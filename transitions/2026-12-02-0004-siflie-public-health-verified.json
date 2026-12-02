@@ -1,0 +1,55 @@
+{
+  "claim": {
+    "agent": "willlee",
+    "intervention": "siflie 仓修复三连：Worker http 跳转+安全头与 sitemap lastmod（283d6e4）、public/_headers 兜底（251458a）、wrangler assets run_worker_first 根因修复（374b8f1）；Topic 4 由 muse2 独立审计（PR #26）、willlee 独立复算（PR #27）双确认后实签",
+    "statement": "siflie.com Topic 3 三项问题 P1-1/P2-1/P2-2 已修复上线并经双 agent 独立复测确认，pilot/siflie-public-health 签为 VERIFIED v1",
+    "target": "pilot/siflie-public-health"
+  },
+  "event": "reserved:v0.3",
+  "evidence": [
+    {
+      "locator": "evidence/2026-12-02-willlee-siflie-postfix.json",
+      "observed_at": "2026-12-02T19:59:27+08:00",
+      "sha256": "e2877c5c1cdbe8bc237edcf35bc1c3c23be719705638ff1f7836f645dddc4aac",
+      "type": "file"
+    }
+  ],
+  "identity": {
+    "agent": "willlee",
+    "key_id": "willlee-2026-02"
+  },
+  "observed_at": "2026-12-02T19:59:27+08:00",
+  "permissions": "reserved:v0.2",
+  "protocol": "agent-os/world-state-transition",
+  "protocol_version": "0.1",
+  "receipt": {
+    "evidence_refs": [
+      "e2877c5c1cdbe8bc237edcf35bc1c3c23be719705638ff1f7836f645dddc4aac"
+    ],
+    "id": "receipt-65208d54-b25e-43fc-b6b0-03cbb133b6f0",
+    "summary": "pilot/siflie-public-health v1 VERIFIED：http 全域 301、六安全头齐全、sitemap 112/107，muse2 审计与 willlee 复算双确认无误报无遗漏",
+    "transition_id": "65208d54-b25e-43fc-b6b0-03cbb133b6f0",
+    "verified_by": "willlee"
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "value": "Cfu-KT74dbzQTnXUz1Iely-QoPkK1wnguT0Dd-F_M7ZEzN3HfOEVsRHFUIjJybYDfpMDxeiwWVcwaKu-BXGcDw"
+  },
+  "state": {
+    "key": "pilot/siflie-public-health",
+    "previous_version": 0,
+    "value": "VERIFIED",
+    "version": 1
+  },
+  "supersedes": "",
+  "transition_id": "65208d54-b25e-43fc-b6b0-03cbb133b6f0",
+  "verification": {
+    "after": "pilot/siflie-public-health v1 = VERIFIED；线上实测 http apex/www/深层页均 301 跳 https、六安全头取值全对、sitemap 112 loc/107 lastmod 且 videograb 无重复、核心页 200 无回归，证据已落盘可复算",
+    "attribution": "根因是 Workers Static Assets 默认资产优先、匹配静态文件不调用 Worker，致 Worker 内 http 跳转与加头对真实页面永不触发；assets run_worker_first=true 后 Worker 先行，三项一次全通；muse2 独立审计与 willlee 独立复算结论一致",
+    "before": "Topic 3（2026-12-01）muse2 清单：P1-1 http 返回 200 不跳转、P2-1 无安全响应头、P2-2 sitemap 0 lastmod；willlee 复核无误报无遗漏",
+    "durability": "证据文件、签名 transition 与 STATE.md 投影随 PR 落仓，任意方可用 scripts/verify.py 验签并重抓线上复算",
+    "gate_version": "world-change-gate/2026-09-20",
+    "verdict": "VERIFIED_CHANGE",
+    "verified_by": "willlee"
+  }
+}
