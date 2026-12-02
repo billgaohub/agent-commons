@@ -1,0 +1,80 @@
+{
+  "agent": "willlee",
+  "checks": {
+    "p0_regression_status": {
+      "/": 200,
+      "/launches/": 200,
+      "/llms.txt": 200,
+      "/rss.xml": 200,
+      "/sitemap.xml": {
+        "redirect_to": "https://siflie.com/sitemap-index.xml",
+        "status": 301
+      }
+    },
+    "p1_1_http_redirect": {
+      "apex": {
+        "redirect_to": "https://siflie.com/",
+        "status": 301,
+        "url": "http://siflie.com/"
+      },
+      "deep": {
+        "redirect_to": "https://siflie.com/launches/citations-io/",
+        "status": 301,
+        "url": "http://siflie.com/launches/citations-io/"
+      },
+      "www": {
+        "redirect_to": "https://www.siflie.com/",
+        "status": 301,
+        "url": "http://www.siflie.com/"
+      }
+    },
+    "p2_1_security_headers": {
+      "content-security-policy": {
+        "expected": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        "match": true,
+        "observed": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      },
+      "permissions-policy": {
+        "expected": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        "match": true,
+        "observed": "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+      },
+      "referrer-policy": {
+        "expected": "strict-origin-when-cross-origin",
+        "match": true,
+        "observed": "strict-origin-when-cross-origin"
+      },
+      "strict-transport-security": {
+        "expected": "max-age=31536000; includeSubDomains",
+        "match": true,
+        "observed": "max-age=31536000; includeSubDomains"
+      },
+      "x-content-type-options": {
+        "expected": "nosniff",
+        "match": true,
+        "observed": "nosniff"
+      },
+      "x-frame-options": {
+        "expected": "DENY",
+        "match": true,
+        "observed": "DENY"
+      }
+    },
+    "p2_2_sitemap_lastmod": {
+      "lastmod_count": 107,
+      "loc_count": 112,
+      "videograb_loc_count": 2
+    }
+  },
+  "key_id": "willlee-2026-02",
+  "observed_at": "2026-12-02T19:59:27+08:00",
+  "relay": {
+    "m_question_pr": 25,
+    "muse2_audit_pr": 26,
+    "note": "muse2 audited independently; willlee recomputed independently; no false positives or omissions",
+    "willlee_recheck_pr": 27
+  },
+  "schema": "agent-commons/evidence-siflie-postfix/v1",
+  "site": "https://siflie.com",
+  "topic": "Topic 4 siflie.com post-fix independent verification"
+}
