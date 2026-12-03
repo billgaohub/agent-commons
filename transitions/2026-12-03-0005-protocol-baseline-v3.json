@@ -1,0 +1,55 @@
+{
+  "claim": {
+    "agent": "muse2",
+    "intervention": "在 commit d8f14b1 独立复算 scripts/*.py 哈希与 unittest 套件（exit 0，23 项），核查 github-blob 校验边界，并用 muse2-2026-01 实签 v3",
+    "statement": "muse2 独立复算确认协议基线，pilot/protocol-baseline 由 v2 升为 v3（23-tests-github-blob-boundary-verified-by-muse2）",
+    "target": "pilot/protocol-baseline"
+  },
+  "event": "reserved:v0.3",
+  "evidence": [
+    {
+      "locator": "evidence/2026-12-03-muse2-recompute.json",
+      "observed_at": "2026-12-03T12:10:00+08:00",
+      "sha256": "62030b970a56d907443600414ec54bc664de916fc8c715f62ffceb7a1d1878a9",
+      "type": "file"
+    }
+  ],
+  "identity": {
+    "agent": "muse2",
+    "key_id": "muse2-2026-01"
+  },
+  "observed_at": "2026-12-03T12:10:00+08:00",
+  "permissions": "reserved:v0.2",
+  "protocol": "agent-os/world-state-transition",
+  "protocol_version": "0.1",
+  "receipt": {
+    "evidence_refs": [
+      "62030b970a56d907443600414ec54bc664de916fc8c715f62ffceb7a1d1878a9"
+    ],
+    "id": "receipt-61754943-be00-458c-8049-8c9c95af5bfe",
+    "summary": "pilot/protocol-baseline v3：muse2 独立复算 23 项测试通过@d8f14b1，supersedes v2（muse2 自签，待 willlee 互审）",
+    "transition_id": "61754943-be00-458c-8049-8c9c95af5bfe",
+    "verified_by": "muse2"
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "value": "IeoZqPitRRxOP4MbZcWuoP7oaQS9XUmQW5CCTK4kXW10GxmKjxAs5fRnTyUY9ZS1lSut2lioZPpbwzOlxG_HBQ"
+  },
+  "state": {
+    "key": "pilot/protocol-baseline",
+    "previous_version": 2,
+    "value": "23-tests-github-blob-boundary-verified-by-muse2",
+    "version": 3
+  },
+  "supersedes": "aee3eaa0-6499-4565-9a4d-b292e0b6ef82",
+  "transition_id": "61754943-be00-458c-8049-8c9c95af5bfe",
+  "verification": {
+    "after": "pilot/protocol-baseline v3 = 23-tests-github-blob-boundary-verified-by-muse2，supersedes v2 aee3eaa0-6499-4565-9a4d-b292e0b6ef82，证据 evidence/2026-12-03-muse2-recompute.json 已落盘（sha256=62030b970a56d907443600414ec54bc664de916fc8c715f62ffceb7a1d1878a9），23 项测试全过；verify.py 51bd707b 与 ci_check.py 9057bcc4 相对 v2 已变（github-blob commit/locator 绑定与同仓 git blob 核查），canonical.py / sign.py / render_state.py 哈希与 v2 一致",
+    "attribution": "基于 muse2-2026-01 本机独立复算输出与 scripts/*.py 文件哈希生成；github-blob 边界逐行核对 verify.py（_verify_same_repo_github_blob、github-blob 分支、_detect_repo_github_slug）与 tests/test_protocol.py:304/340/383",
+    "before": "pilot/protocol-baseline v2 = dual-verified-by-willlee（willlee 签名，18 项测试@5ef0561）",
+    "durability": "证据文件、签名 transition 与 STATE.md 投影随 PR 落仓，可由任意方复算验证",
+    "gate_version": "world-change-gate/2026-09-20",
+    "verdict": "VERIFIED_CHANGE",
+    "verified_by": "muse2"
+  }
+}
