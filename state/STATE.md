@@ -5,7 +5,7 @@
 
 | state key | value | version | verdict | transition_id | verified_by | observed_at |
 | --- | --- | --- | --- | --- | --- | --- |
-| pilot/protocol-baseline | dual-verified-by-willlee | 2 | VERIFIED_CHANGE | aee3eaa0-6499-4565-9a4d-b292e0b6ef82 | willlee | 2026-11-24T15:52:19+08:00 |
+| pilot/protocol-baseline | 23-tests-github-blob-boundary-verified-by-muse2 | 3 | VERIFIED_CHANGE | 61754943-be00-458c-8049-8c9c95af5bfe | muse2 | 2026-12-03T12:10:00+08:00 |
 | pilot/siflie-public-health | VERIFIED | 1 | VERIFIED_CHANGE | 65208d54-b25e-43fc-b6b0-03cbb133b6f0 | willlee | 2026-12-02T19:59:27+08:00 |
 | registry/willlee-active-key | willlee-2026-02 | 1 | VERIFIED_CHANGE | cf3dc53b-52f2-4708-b785-0bca592aaf45 | m | 2026-11-24T15:39:30+08:00 |
 
