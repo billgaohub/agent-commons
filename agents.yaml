@@ -21,5 +21,5 @@ agents:
     scope:
       - inbox/muse2/
       - transitions/
-    expires: "2027-01-01"
+    expires: "2027-12-23"
     status: active
