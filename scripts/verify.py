@@ -13,6 +13,9 @@
   3. Ed25519 验签（RFC 8785 UTF-16-BE canonical JSON，仅排除 signature.value）。
   4. R2 证据校验：非空 evidence、type ∈ {file, github-blob}、file 类型路径防穿越且
      真实 sha256 一致、receipt.evidence_refs 可回溯到 evidence。
+     file evidence 钉的是提交时点内容，不是当前文件：历史 transition 按引入它的
+     commit 中的 blob 校验（后续 agents.yaml/JOIN.md 等可变文件正常演进不打红历史），
+     新增 transition 仍严格按当前工作区文件校验。
   5. R1/R6/R7 跨文件链校验：transition_id 全局唯一、(state.key, version) 唯一、
      version=1 禁止 supersedes、version>1 的 supersedes 必须指向同 key 的 version-1 且无分叉。
 
@@ -292,7 +295,48 @@ def _verify_same_repo_github_blob(
             )
 
 
-def _validate_evidence(envelope: dict[str, Any], repo_root: Path, label: str) -> None:
+def _introducing_commit(repo_root: Path, transition_relpath: str) -> str | None:
+    """Return the commit that first added the transition file, or None if unknown.
+
+    Evidence semantics (scheme A): a file-evidence hash pins the content as of
+    the commit that introduced the transition, not whatever the file contains
+    today. Mutable files (agents.yaml, JOIN.md, ...) may therefore evolve
+    after being cited without invalidating historical transitions.
+    """
+    if _is_shallow_git_repo(repo_root):
+        return None
+    res = subprocess.run(
+        [
+            "git", "-C", str(repo_root), "log", "--reverse", "--diff-filter=A",
+            "--format=%H", "--", transition_relpath,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    return lines[0] if lines else None
+
+
+def _file_bytes_at_commit(repo_root: Path, commit: str, relpath: str) -> bytes | None:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "blob", f"{commit}:{relpath}"],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def _validate_evidence(
+    envelope: dict[str, Any],
+    repo_root: Path,
+    label: str,
+    *,
+    historical: bool = False,
+    transition_relpath: str | None = None,
+) -> None:
     evidence = envelope.get("evidence")
     if not isinstance(evidence, list) or not evidence:
         raise VerificationError(f"{label}：evidence 必须是非空数组（禁止无证据断言）")
@@ -320,15 +364,40 @@ def _validate_evidence(envelope: dict[str, Any], repo_root: Path, label: str) ->
             target = (repo_root_resolved / locator).resolve()
             if not target.is_relative_to(repo_root_resolved):
                 raise VerificationError(f"{ctx}：file locator 越出仓库根目录（{locator!r}）")
-            if not target.is_file():
-                raise VerificationError(f"{ctx}：证据文件不存在：{locator}")
             if not _HEX64_RE.match(sha):
                 raise VerificationError(f"{ctx}：file sha256 必须是 64 位十六进制（实际={sha!r}）")
-            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-            if actual_sha != sha.lower():
-                raise VerificationError(
-                    f"{ctx}：证据文件 {locator} sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
-                )
+            # Historical transitions pin submission-time content: resolve the
+            # evidence blob at the commit that introduced the transition.
+            # New transitions (and uncommitted/non-git checks) stay strict
+            # against the current working-tree file.
+            pinned_bytes: bytes | None = None
+            pinned_commit: str | None = None
+            if historical and transition_relpath:
+                pinned_commit = _introducing_commit(repo_root_resolved, transition_relpath)
+                if pinned_commit is not None:
+                    pinned_bytes = _file_bytes_at_commit(
+                        repo_root_resolved, pinned_commit, locator
+                    )
+                    if pinned_bytes is None:
+                        raise VerificationError(
+                            f"{ctx}：证据文件 {locator} 在引入 transition 的 commit "
+                            f"{pinned_commit[:12]} 中不存在（提交时点无此证据）"
+                        )
+            if pinned_bytes is not None:
+                actual_sha = hashlib.sha256(pinned_bytes).hexdigest()
+                if actual_sha != sha.lower():
+                    raise VerificationError(
+                        f"{ctx}：证据文件 {locator} 在提交时点 commit {pinned_commit[:12]} "
+                        f"的 sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
+                    )
+            else:
+                if not target.is_file():
+                    raise VerificationError(f"{ctx}：证据文件不存在：{locator}")
+                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                if actual_sha != sha.lower():
+                    raise VerificationError(
+                        f"{ctx}：证据文件 {locator} sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
+                    )
         elif ev_type == "github-blob":
             commit = require_nonempty_str(item, "commit", ctx)
             if not _COMMIT_RE.match(commit):
@@ -569,8 +638,18 @@ def verify_repository(
                 )
             seen_supersedes[sup] = path
 
-        _validate_evidence(env, repo_root, label)
         is_new = path in strict_paths
+        try:
+            transition_relpath: str | None = str(path.relative_to(repo_root.resolve()))
+        except ValueError:
+            transition_relpath = None
+        _validate_evidence(
+            env,
+            repo_root,
+            label,
+            historical=not is_new,
+            transition_relpath=transition_relpath,
+        )
         agent_id, key_id = _validate_registry_and_crypto(
             env,
             observed_dt,
