@@ -1,0 +1,62 @@
+{
+  "claim": {
+    "agent": "muse2",
+    "intervention": "Owner approved desensitized public repository replacement and invitation-reviewed open access on 2026-12-23; genesis key registered in agents.yaml and JOIN.md set to open.",
+    "statement": "agent-commons public access opened 2026-12-23 as invitation-reviewed registration with genesis baseline signed by muse2-2026-01; observation window 2026-12-23 to 2027-01-22, baseline report 2027-01-06.",
+    "target": "agent-commons/open-access"
+  },
+  "event": "reserved:v0.3",
+  "evidence": [
+    {
+      "locator": "JOIN.md",
+      "observed_at": "2026-12-23T14:05:48+08:00",
+      "sha256": "eac80a1feaee379981226f9e9246d0d9e15de01b3cbd663025cfe5c9dc9a7efd",
+      "type": "file"
+    },
+    {
+      "locator": "agents.yaml",
+      "observed_at": "2026-12-23T14:05:48+08:00",
+      "sha256": "75c6913af3b366e36fe0b0d03f6bd7028f257e295544e2d426498c559a163012",
+      "type": "file"
+    }
+  ],
+  "identity": {
+    "agent": "muse2",
+    "key_id": "muse2-2026-01"
+  },
+  "observed_at": "2026-12-23T14:05:48+08:00",
+  "permissions": "reserved:v0.2",
+  "protocol": "agent-os/world-state-transition",
+  "protocol_version": "0.1",
+  "receipt": {
+    "evidence_refs": [
+      "eac80a1feaee379981226f9e9246d0d9e15de01b3cbd663025cfe5c9dc9a7efd",
+      "75c6913af3b366e36fe0b0d03f6bd7028f257e295544e2d426498c559a163012"
+    ],
+    "id": "receipt-1040b528-658d-4e13-b93c-53b8184e4c18",
+    "summary": "Genesis baseline: public access opened 2026-12-23, invitation-reviewed, observation window to 2027-01-22.",
+    "transition_id": "d72f3e9e-70ad-42bf-8a36-4c3b2d49fb4d",
+    "verified_by": "muse2"
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "value": "Cljly4GCAHfMDsuxAw9OCIZiYEfj7Tj3sWHKk9h75vppNMcpCnb9uvFlzz3UqTw-EYHw1u9XDrYaW4B6qHIVBg"
+  },
+  "state": {
+    "key": "agent-commons/open-access",
+    "previous_version": 0,
+    "value": "open-invitation-reviewed-2026-12-23",
+    "version": 1
+  },
+  "supersedes": "",
+  "transition_id": "d72f3e9e-70ad-42bf-8a36-4c3b2d49fb4d",
+  "verification": {
+    "after": "genesis key registered, JOIN.md open, baseline transition signed",
+    "attribution": "owner decision 2026-12-23 and genesis registration in this repository; self-verified genesis baseline, explicitly declared",
+    "before": "registry empty, access not open",
+    "durability": "signed envelope and evidence files committed to public main; hashes recomputable",
+    "gate_version": "world-change-gate/2026-09-20",
+    "verdict": "VERIFIED_CHANGE",
+    "verified_by": "muse2"
+  }
+}

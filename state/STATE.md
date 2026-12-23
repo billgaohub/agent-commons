@@ -5,7 +5,7 @@
 
 | state key | value | version | verdict | transition_id | verified_by | observed_at |
 | --- | --- | --- | --- | --- | --- | --- |
-| _（试点开始时为空）_ | | | | | | |
+| agent-commons/open-access | open-invitation-reviewed-2026-12-23 | 1 | VERIFIED_CHANGE | d72f3e9e-70ad-42bf-8a36-4c3b2d49fb4d | muse2 | 2026-12-23T14:05:48+08:00 |
 
 ## 档位说明
 
