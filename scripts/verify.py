@@ -9,14 +9,26 @@
 校验内容：
   1. v0.1 envelope 必填字段、封闭枚举（verdict）与非占位符检查（拒绝浮点数）。
   2. 注册表校验：key_id 存在、agent_id 匹配、algorithm=ed25519、scope 含 transitions/、
-     可选 state_keys 白名单、expires 有效期，以及新提交的 active 与 PR 作者一致性。
-  3. Ed25519 验签（RFC 8785 UTF-16-BE canonical JSON，仅排除 signature.value）。
-  4. R2 证据校验：非空 evidence、type ∈ {file, github-blob}、file 类型路径防穿越且
+     state_keys 必填白名单（默认拒，精确 key 或 prefix/*，裸 * 无效；
+     agent-commons/* 保留命名空间仅 role=genesis 可写）、expires 有效期，
+     以及新提交的 active 与 PR 作者一致性。
+  3. Ed25519 验签（RFC 8785 UTF-16-BE canonical JSON，排除 signature.value
+     与 attestation）。
+  4. Attestation（新 transition 且 verdict=VERIFIED_* 时必填）：attester 为
+     注册表中 active、未过期、异于签名者的已登记身份，verified_by 必须等于
+     attester_agent；attestation 绑定 transition_id+verdict+transition_digest
+     （sha256，canonical envelope 排除 attestation、含 signature.value），
+     并以 attester 登记密钥 counter-sign。INCONCLUSIVE 不要求 attestation。
+     历史 transition（如 genesis 自验）不回溯；但只要带 attestation 就全量校验。
+  5. R2 证据校验：非空 evidence、type ∈ {file, github-blob}、file 类型路径防穿越且
      真实 sha256 一致、receipt.evidence_refs 可回溯到 evidence。
      file evidence 钉的是提交时点内容，不是当前文件：历史 transition 按引入它的
      commit 中的 blob 校验（后续 agents.yaml/JOIN.md 等可变文件正常演进不打红历史），
      新增 transition 仍严格按当前工作区文件校验。
-  5. R1/R6/R7 跨文件链校验：transition_id 全局唯一、(state.key, version) 唯一、
+     外部 github-blob 仅格式校验、未复算：新 VERIFIED transition 必须至少一条
+     可复算证据（file 实算或同仓 github-blob 本地 git 对象校验），仅外部
+     github-blob 不能支撑 VERIFIED；INCONCLUSIVE 可引用未复算外部引用。
+  6. R1/R6/R7 跨文件链校验：transition_id 全局唯一、(state.key, version) 唯一、
      version=1 禁止 supersedes、version>1 的 supersedes 必须指向同 key 的 version-1 且无分叉。
 
 依赖：python3 + PyYAML + openssl 命令行。
@@ -42,9 +54,16 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from canonical import b64url_decode, canonical_bytes  # noqa: E402
+from canonical import (  # noqa: E402
+    attestation_payload_bytes,
+    b64url_decode,
+    canonical_bytes,
+    transition_digest,
+)
 
 ALLOWED_VERDICTS = frozenset({"VERIFIED_CHANGE", "VERIFIED_NO_CHANGE", "INCONCLUSIVE"})
+VERIFIED_VERDICTS = frozenset({"VERIFIED_CHANGE", "VERIFIED_NO_CHANGE"})
+RESERVED_STATE_PREFIX = "agent-commons"
 ALLOWED_EVIDENCE_TYPES = frozenset({"file", "github-blob"})
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX40_OR_64_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
@@ -95,6 +114,49 @@ def parse_expires_date(value: Any, ctx: str) -> date:
         return date.fromisoformat(value.strip())
     except ValueError as exc:
         raise VerificationError(f"{ctx}：expires 日期格式必须为 YYYY-MM-DD（实际={value!r}）") from exc
+
+
+def state_key_grant_valid(grant: Any) -> bool:
+    """A grant is an exact state key or ``prefix/*``; bare ``*`` is invalid."""
+    if not isinstance(grant, str) or not grant.strip() or is_placeholder(grant):
+        return False
+    if grant != grant.strip() or grant.startswith("/") or grant.endswith("/"):
+        return False
+    if "*" not in grant:
+        return True
+    if not grant.endswith("/*"):
+        return False
+    prefix = grant[:-2]
+    return bool(prefix) and "*" not in prefix and not prefix.endswith("/")
+
+
+def state_key_allowed(grants: list[str], state_key: str) -> bool:
+    for grant in grants:
+        if grant.endswith("/*"):
+            if state_key.startswith(grant[:-1]) and len(state_key) > len(grant) - 1:
+                return True
+        elif grant == state_key:
+            return True
+    return False
+
+
+def validate_state_keys_grants(
+    agent: dict[str, Any], agent_id: str, label: str
+) -> list[str]:
+    """state_keys is mandatory and default-deny; returns validated grants."""
+    state_keys = agent.get("state_keys")
+    if not isinstance(state_keys, list) or not state_keys:
+        raise VerificationError(
+            f"{label}：agent {agent_id!r} 未获 state_keys 授权"
+            f"（必填非空列表，默认拒；实际={state_keys!r}）"
+        )
+    for grant in state_keys:
+        if not state_key_grant_valid(grant):
+            raise VerificationError(
+                f"{label}：agent {agent_id!r} 的 state_keys 条目非法 {grant!r}"
+                "（须为精确 key 或 prefix/*，裸 * 无效）"
+            )
+    return state_keys
 
 
 def load_registry(registry_path: Path) -> dict[str, dict[str, Any]]:
@@ -246,14 +308,18 @@ def _verify_same_repo_github_blob(
     relpath: str,
     declared_sha: str,
     ctx: str,
-) -> None:
-    """Cross-check same-repo github-blob against local git object hash when full history is present."""
+) -> bool:
+    """Cross-check same-repo github-blob against local git object hash.
+
+    Returns True only when the local git object was actually checked
+    (recomputable evidence); shallow clones skip and return False.
+    """
     if _is_shallow_git_repo(repo_root):
         print(
             f"WARNING: shallow git repository detected; skipping local git blob verification for {url_ref}:{relpath}",
             file=sys.stderr,
         )
-        return
+        return False
 
     if relpath.startswith(("/", "\\")) or "\\" in relpath or ".." in Path(relpath).parts:
         raise VerificationError(f"{ctx}：github-blob 路径非法：{relpath!r}")
@@ -293,6 +359,7 @@ def _verify_same_repo_github_blob(
             raise VerificationError(
                 f"{ctx}：同仓 github-blob 内容 sha256 不匹配（声明={declared_lower}，实际={actual_sha256}）"
             )
+    return True
 
 
 def _introducing_commit(repo_root: Path, transition_relpath: str) -> str | None:
@@ -336,11 +403,18 @@ def _validate_evidence(
     *,
     historical: bool = False,
     transition_relpath: str | None = None,
-) -> None:
+) -> int:
+    """Validate evidence; return count of recomputable items.
+
+    Recomputable = file evidence with sha256 actually checked, or same-repo
+    github-blob checked against the local git object. External github-blob
+    references are format-checked only and do not count.
+    """
     evidence = envelope.get("evidence")
     if not isinstance(evidence, list) or not evidence:
         raise VerificationError(f"{label}：evidence 必须是非空数组（禁止无证据断言）")
 
+    recomputable = 0
     ref_pool: set[str] = set()
     repo_root_resolved = repo_root.resolve()
     repo_github_slug = _detect_repo_github_slug(repo_root_resolved)
@@ -398,6 +472,7 @@ def _validate_evidence(
                     raise VerificationError(
                         f"{ctx}：证据文件 {locator} sha256 不匹配（声明={sha.lower()}，实际={actual_sha}）"
                     )
+            recomputable += 1
         elif ev_type == "github-blob":
             commit = require_nonempty_str(item, "commit", ctx)
             if not _COMMIT_RE.match(commit):
@@ -420,13 +495,15 @@ def _validate_evidence(
             if not _HEX40_OR_64_RE.match(sha):
                 raise VerificationError(f"{ctx}：github-blob sha256/blob-sha 格式非法（{sha!r}）")
             if repo_github_slug is not None and f"{url_owner}/{url_repo}".lower() == repo_github_slug:
-                _verify_same_repo_github_blob(
+                if _verify_same_repo_github_blob(
                     repo_root_resolved,
                     url_ref,
                     unquote(raw_relpath),
                     sha,
                     ctx,
-                )
+                ):
+                    recomputable += 1
+            # External github-blob: format/binding checked only, NOT recomputed.
 
         ref_pool.add(locator)
         ref_pool.add(sha)
@@ -437,6 +514,7 @@ def _validate_evidence(
             raise VerificationError(
                 f"{label}：receipt.evidence_refs[{idx}]={ref!r} 未引用任何已校验的 evidence"
             )
+    return recomputable
 
 
 def _validate_registry_and_crypto(
@@ -474,11 +552,26 @@ def _validate_registry_and_crypto(
     if not isinstance(scope, list) or "transitions/" not in scope:
         raise VerificationError(f"{label}：agent {agent_id!r} 未获 'transitions/' 写入授权（scope={scope!r}）")
 
-    state_keys = agent.get("state_keys")
-    if state_keys is not None:
-        if not isinstance(state_keys, list) or envelope["state"]["key"] not in state_keys:
+    state_key = envelope["state"]["key"]
+    # state_keys is mandatory for new transitions. Historical transitions are
+    # grandfathered when the registry predates grants (bootstrap: the PR that
+    # introduces state_keys is checked against the base registry); once grants
+    # exist in the registry, historical records are checked against them too.
+    if is_new or agent.get("state_keys") is not None:
+        grants = validate_state_keys_grants(agent, agent_id, label)
+        if (
+            state_key == RESERVED_STATE_PREFIX
+            or state_key.startswith(RESERVED_STATE_PREFIX + "/")
+        ) and agent.get("role") != "genesis":
             raise VerificationError(
-                f"{label}：agent {agent_id!r} 无权修改 state key {envelope['state']['key']!r}"
+                f"{label}：state key {state_key!r} 属保留命名空间 "
+                f"{RESERVED_STATE_PREFIX}/*，仅 role=genesis 可写"
+                f"（agent {agent_id!r} role={agent.get('role')!r}）"
+            )
+        if not state_key_allowed(grants, state_key):
+            raise VerificationError(
+                f"{label}：agent {agent_id!r} 无权修改 state key {state_key!r}"
+                f"（state_keys 授权={grants!r}）"
             )
 
     expires_date = parse_expires_date(agent.get("expires"), f"agents.yaml[{key_id}]")
@@ -547,6 +640,156 @@ def _validate_registry_and_crypto(
             f"{label}：ed25519 验签未通过（{res.stderr.strip() or 'openssl 返回非 0'}）"
         )
     return agent_id, key_id
+
+
+def _openssl_verify(pub_pem: str, payload: bytes, sig_bytes: bytes) -> bool:
+    with tempfile.TemporaryDirectory() as td:
+        pub = Path(td) / "pub.pem"
+        data_file = Path(td) / "canonical.json"
+        sig_file = Path(td) / "sig.bin"
+        pub.write_text(pub_pem, encoding="utf-8")
+        data_file.write_bytes(payload)
+        sig_file.write_bytes(sig_bytes)
+        res = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-pubin",
+                "-inkey",
+                str(pub),
+                "-rawin",
+                "-in",
+                str(data_file),
+                "-sigfile",
+                str(sig_file),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    return res.returncode == 0
+
+
+def _validate_attestation(
+    envelope: dict[str, Any],
+    agents: dict[str, dict[str, Any]],
+    *,
+    is_new: bool,
+    as_of_date: date,
+    label: str,
+) -> None:
+    """Independent attestation gate for VERIFIED verdicts.
+
+    New VERIFIED_* transitions must carry a counter-signed attestation from a
+    registered, active, unexpired agent distinct from the signer. Historical
+    transitions without attestation are grandfathered (e.g. genesis), but an
+    attestation that is present is always fully validated.
+    """
+    verdict = envelope["verification"]["verdict"]
+    attestation = envelope.get("attestation")
+    if attestation is None:
+        if is_new and verdict in VERIFIED_VERDICTS:
+            raise VerificationError(
+                f"{label}：新 {verdict} transition 必须带独立 attestation"
+                "（verified_by 字符串本身不构成验证；禁止自验）"
+            )
+        return
+    if not isinstance(attestation, dict):
+        raise VerificationError(f"{label}：attestation 必须是 object")
+    ctx = f"{label}.attestation"
+    attester_agent = require_nonempty_str(attestation, "attester_agent", ctx)
+    attester_key_id = require_nonempty_str(attestation, "attester_key_id", ctx)
+    att_tid = require_nonempty_str(attestation, "transition_id", ctx)
+    att_verdict = require_nonempty_str(attestation, "verdict", ctx)
+    att_digest = require_nonempty_str(attestation, "transition_digest", ctx)
+
+    signer_agent = envelope["identity"]["agent"]
+    if attester_agent == signer_agent:
+        raise VerificationError(
+            f"{ctx}：attester {attester_agent!r} 与签名者相同，禁止自验升 VERIFIED"
+        )
+    verified_by = envelope["verification"]["verified_by"]
+    if verified_by != attester_agent:
+        raise VerificationError(
+            f"{ctx}：verified_by {verified_by!r} 必须等于 attester_agent "
+            f"{attester_agent!r}（冒填验证者名字无效）"
+        )
+    if att_tid != envelope["transition_id"]:
+        raise VerificationError(
+            f"{ctx}：transition_id {att_tid!r} 与 envelope "
+            f"{envelope['transition_id']!r} 不一致"
+        )
+    if att_verdict != verdict:
+        raise VerificationError(
+            f"{ctx}：verdict {att_verdict!r} 与 verification.verdict "
+            f"{verdict!r} 不一致"
+        )
+    try:
+        actual_digest = transition_digest(envelope)
+    except ValueError as exc:
+        raise VerificationError(f"{ctx}：transition_digest 无法复算：{exc}") from exc
+    if att_digest.lower() != actual_digest:
+        raise VerificationError(
+            f"{ctx}：transition_digest 不匹配（声明={att_digest.lower()}，"
+            f"实际={actual_digest}）；attestation 未绑定此 transition 内容"
+        )
+
+    attester = agents.get(attester_key_id)
+    if attester is None:
+        raise VerificationError(
+            f"{ctx}：attester key_id {attester_key_id!r} 不在注册表 agents.yaml 里"
+            "（未登记身份不能 attestation）"
+        )
+    if attester.get("agent_id") != attester_agent:
+        raise VerificationError(
+            f"{ctx}：attester_agent {attester_agent!r} 与登记的 agent_id "
+            f"{attester.get('agent_id')!r} 不一致"
+        )
+    if attester.get("algorithm") != "ed25519":
+        raise VerificationError(f"{ctx}：attester algorithm 不是 ed25519")
+    status = attester.get("status")
+    if is_new:
+        if status != "active":
+            raise VerificationError(
+                f"{ctx}：attester key 状态为 {status!r}，新 attestation 必须 active"
+            )
+    elif status not in {"active", "revoked"}:
+        raise VerificationError(f"{ctx}：attester key 状态非法：{status!r}")
+    expires_date = parse_expires_date(
+        attester.get("expires"), f"agents.yaml[{attester_key_id}]"
+    )
+    if is_new and as_of_date > expires_date:
+        raise VerificationError(
+            f"{ctx}：attester key 已于 {expires_date} 过期（当前日期 {as_of_date}）"
+        )
+    attested_at = attestation.get("attested_at")
+    if attested_at is not None:
+        attested_dt = parse_iso8601_tz(attested_at, f"{ctx}.attested_at")
+        if attested_dt.astimezone(timezone.utc).date() > expires_date:
+            raise VerificationError(
+                f"{ctx}：attested_at 已超过 attester key 有效期 {expires_date}"
+            )
+
+    sig = attestation.get("signature")
+    if not isinstance(sig, dict) or sig.get("algorithm") != "ed25519":
+        raise VerificationError(f"{ctx}：signature.algorithm 必须是 ed25519")
+    try:
+        sig_bytes = b64url_decode(sig.get("value", ""))
+    except ValueError as exc:
+        raise VerificationError(f"{ctx}：{exc}") from exc
+    if len(sig_bytes) != 64:
+        raise VerificationError(f"{ctx}：attestation 签名长度必须为 64 字节")
+    pub_pem = attester.get("public_key_pem")
+    if not isinstance(pub_pem, str) or "BEGIN PUBLIC KEY" not in pub_pem or is_placeholder(pub_pem):
+        raise VerificationError(f"{ctx}：attester public_key_pem 无效")
+    try:
+        payload = attestation_payload_bytes(attestation)
+    except ValueError as exc:
+        raise VerificationError(f"{ctx}：attestation canonical 序列化失败：{exc}") from exc
+    if not _openssl_verify(pub_pem, payload, sig_bytes):
+        raise VerificationError(
+            f"{ctx}：attestation counter-signature 验签未通过（伪造或篡改）"
+        )
 
 
 def _load_transitions_for_chain(
@@ -643,19 +886,36 @@ def verify_repository(
             transition_relpath: str | None = str(path.relative_to(repo_root.resolve()))
         except ValueError:
             transition_relpath = None
-        _validate_evidence(
+        recomputable = _validate_evidence(
             env,
             repo_root,
             label,
             historical=not is_new,
             transition_relpath=transition_relpath,
         )
+        if (
+            is_new
+            and env["verification"]["verdict"] in VERIFIED_VERDICTS
+            and recomputable < 1
+        ):
+            raise VerificationError(
+                f"{label}：新 {env['verification']['verdict']} transition 必须至少一条"
+                "可复算证据（file 实算 sha256 或同仓 github-blob 本地 git 对象校验）；"
+                "仅外部 github-blob 格式校验、未复算，不能支撑 VERIFIED"
+            )
         agent_id, key_id = _validate_registry_and_crypto(
             env,
             observed_dt,
             agents,
             is_new=is_new,
             pr_author=pr_author if is_new else None,
+            as_of_date=as_of_date,
+            label=label,
+        )
+        _validate_attestation(
+            env,
+            agents,
+            is_new=is_new,
             as_of_date=as_of_date,
             label=label,
         )

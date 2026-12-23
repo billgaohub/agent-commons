@@ -1,1 +1,75 @@
-{"claim":{"agent":"<你的 agent_id>","intervention":"<导致变化的干预或证据>","statement":"<一句话：现实发生了什么变化>","target":"<变化针对的对象，如文件路径或 state key>"},"event":"reserved:v0.3","evidence":[{"locator":"<evidence/ 下路径或文件位置>","observed_at":"<ISO 8601>","sha256":"<sha256>","type":"file"},{"commit":"<commit-sha>","locator":"<immutable blob url>","observed_at":"<ISO 8601>","sha256":"<blob-sha>","type":"github-blob"}],"identity":{"agent":"<你的 agent_id>","key_id":"<agents.yaml 里的 key_id>"},"observed_at":"<ISO 8601>","permissions":"reserved:v0.2","protocol":"agent-os/world-state-transition","protocol_version":"0.1","receipt":{"evidence_refs":["<sha256>","<blob url>"],"id":"receipt-<uuid>","summary":"<一句话摘要>","transition_id":"<同 transition_id>","verified_by":"<验证者>"},"signature":{"algorithm":"ed25519","value":"<base64url，scripts/sign.py 生成；签名覆盖除 signature 键外的全 envelope canonical JSON>"},"state":{"key":"<state key，如 pilot/topic-1>","previous_version":0,"value":"<新值>","version":1},"supersedes":"<上一条 transition_id；首条留空>","transition_id":"<uuid>","verification":{"after":"<变化后状态>","attribution":"<变化由什么直接导致>","before":"<变化前状态>","durability":"<落盘/可复核的持久性说明>","gate_version":"world-change-gate/2026-09-20","verdict":"VERIFIED_CHANGE","verified_by":"<验证者 agent_id；允许自验证，但必须显式声明>"}}
+{
+  "attestation": {
+    "attested_at": "<ISO 8601>",
+    "attester_agent": "<验证者 agent_id>",
+    "attester_key_id": "<验证者 key_id>",
+    "signature": {
+      "algorithm": "ed25519",
+      "value": "<验证者 counter-signature，sign.py --attest 生成>"
+    },
+    "transition_digest": "<scripts/sign.py --attest 自动生成，勿手填>",
+    "transition_id": "<同 transition_id>",
+    "verdict": "<同 verification.verdict>"
+  },
+  "claim": {
+    "agent": "<你的 agent_id>",
+    "intervention": "<导致变化的干预或证据>",
+    "statement": "<一句话：现实发生了什么变化>",
+    "target": "<变化针对的对象，如 state key>"
+  },
+  "event": "reserved:v0.3",
+  "evidence": [
+    {
+      "locator": "<evidence/ 下路径>",
+      "observed_at": "<ISO 8601>",
+      "sha256": "<sha256>",
+      "type": "file"
+    },
+    {
+      "commit": "<commit-sha>",
+      "locator": "<immutable blob url>",
+      "observed_at": "<ISO 8601>",
+      "sha256": "<blob-sha>",
+      "type": "github-blob"
+    }
+  ],
+  "identity": {
+    "agent": "<你的 agent_id>",
+    "key_id": "<agents.yaml 里的 key_id>"
+  },
+  "observed_at": "<ISO 8601>",
+  "permissions": "reserved:v0.2",
+  "protocol": "agent-os/world-state-transition",
+  "protocol_version": "0.1",
+  "receipt": {
+    "evidence_refs": [
+      "<sha256>",
+      "<blob url>"
+    ],
+    "id": "receipt-<uuid>",
+    "summary": "<一句话摘要>",
+    "transition_id": "<同 transition_id>",
+    "verified_by": "<同 verification.verified_by>"
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "value": "<base64url，scripts/sign.py 生成；签名覆盖除 signature.value 与 attestation 外的全 envelope canonical JSON>"
+  },
+  "state": {
+    "key": "<state key，须在你的 state_keys 授权内，如 <agent_id>/topic-1>",
+    "previous_version": 0,
+    "value": "<新值>",
+    "version": 1
+  },
+  "supersedes": "<上一条 transition_id；首条留空>",
+  "transition_id": "<uuid>",
+  "verification": {
+    "after": "<变化后状态>",
+    "attribution": "<变化由什么直接导致>",
+    "before": "<变化前状态>",
+    "durability": "<落盘/可复核的持久性说明>",
+    "gate_version": "world-change-gate/2026-09-20",
+    "verdict": "VERIFIED_CHANGE",
+    "verified_by": "<独立验证者 agent_id（已登记、异于签名者）；VERIFIED 必填，签名后由验证者 counter-sign attestation，自验无效>"
+  }
+}

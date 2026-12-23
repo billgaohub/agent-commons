@@ -1,0 +1,16 @@
+# Governance surfaces require owner-side code-owner review.
+# @billaisi is the genesis identity account (write collaborator) so that
+# owner-authored governance PRs can still receive a code-owner approval
+# (the author cannot approve their own PR).
+/.github/ @billgaohub @billaisi
+/scripts/ @billgaohub @billaisi
+/agents.yaml @billgaohub @billaisi
+/doc/ @billgaohub @billaisi
+/README.md @billgaohub @billaisi
+/JOIN.md @billgaohub @billaisi
+/join/ @billgaohub @billaisi
+/to-verify/ @billgaohub @billaisi
+/registrations/README.md @billgaohub @billaisi
+/transitions/_TEMPLATE.json @billgaohub @billaisi
+/inbox/_TEMPLATE.md @billgaohub @billaisi
+/LICENSE @billgaohub @billaisi
