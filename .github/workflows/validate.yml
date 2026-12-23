@@ -3,15 +3,8 @@ name: validate agent-commons PR
 # pull_request_target: the workflow definition and the gate scripts always
 # come from the base branch (main). The PR head is fetched as data only
 # (git worktree) and its scripts/tests/workflow code is NEVER executed.
-# TRANSITIONAL: pull_request is kept only for the bootstrap PR that
-# introduces pull_request_target (the target trigger is read from base,
-# which does not have it yet). A follow-up PR removes pull_request
-# immediately after merge; until then no external registration is approved.
 on:
   pull_request_target:
-    branches:
-      - main
-  pull_request:
     branches:
       - main
   push:
@@ -50,7 +43,7 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request_target" ] || [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
             BASE="${BASE_REF:-main}"
             case "$PR_NUMBER" in
               ''|*[!0-9]*) echo "invalid PR number: $PR_NUMBER" >&2; exit 1 ;;
@@ -60,11 +53,7 @@ jobs:
             git -C base fetch --no-tags origin \
               "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
             git -C base worktree add --detach ../pr refs/remotes/pr/head
-            # Transitional pull_request event runs the PR's own gate (bootstrap
-            # only); pull_request_target always runs base scripts.
-            GATE=base/scripts/ci_check.py
-            if [ "$EVENT_NAME" = "pull_request" ]; then GATE=pr/scripts/ci_check.py; fi
-            python3 "$GATE" \
+            python3 base/scripts/ci_check.py \
               --event pull_request \
               --repo-root pr \
               --base-ref "$BASE" \
@@ -77,14 +66,6 @@ jobs:
               --repo-owner "$REPO_OWNER"
           fi
 
-      # Tests come from base under pull_request_target/push; the transitional
-      # pull_request event runs the PR tests (bootstrap only, removed next PR).
-      - name: Run protocol test suite
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            python3 -m unittest discover -s pr/tests -v
-          else
-            python3 -m unittest discover -s base/tests -v
-          fi
+      # Tests also come from base; PR-supplied tests are never executed.
+      - name: Run protocol test suite (base tests only)
+        run: python3 -m unittest discover -s base/tests -v
