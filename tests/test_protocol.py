@@ -1,0 +1,1209 @@
+#!/usr/bin/env python3
+"""agent-commons 协议安全、状态投影与 CI 门禁测试集（零私钥入库）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import ci_check  # noqa: E402
+from canonical import canonical_bytes  # noqa: E402
+from render_state import render_state_markdown  # noqa: E402
+
+
+def _gen_ed25519_keypair(directory: Path, name: str) -> tuple[Path, str]:
+    priv = directory / f"{name}.key"
+    pub = directory / f"{name}.pub.pem"
+    subprocess.run(
+        ["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(priv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return priv, pub.read_text(encoding="utf-8")
+
+
+def _write_registry(path: Path, entries: list[dict]) -> None:
+    import yaml
+
+    path.write_text(yaml.safe_dump({"agents": entries}, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def _make_agent_entry(
+    *,
+    agent_id: str,
+    github_user: str,
+    key_id: str,
+    pub_pem: str,
+    scope: list[str] | None = None,
+    expires: str = "2027-01-01",
+    status: str = "active",
+    state_keys: list[str] | None = None,
+) -> dict:
+    entry = {
+        "agent_id": agent_id,
+        "github_user": github_user,
+        "key_id": key_id,
+        "algorithm": "ed25519",
+        "public_key_pem": pub_pem,
+        "scope": scope if scope is not None else [f"inbox/{agent_id}/", "transitions/"],
+        "expires": expires,
+        "status": status,
+    }
+    if state_keys is not None:
+        entry["state_keys"] = state_keys
+    return entry
+
+
+def _make_transition(
+    *,
+    tid: str,
+    agent: str,
+    key_id: str,
+    state_key: str,
+    state_value: object,
+    version: int,
+    supersedes: str = "",
+    verdict: str = "VERIFIED_CHANGE",
+    evidence_locator: str = "evidence/e1.txt",
+    evidence_sha256: str = "",
+    observed_at: str = "2026-11-24T12:00:00+08:00",
+) -> dict:
+    return {
+        "protocol": "agent-os/world-state-transition",
+        "protocol_version": "0.1",
+        "transition_id": tid,
+        "supersedes": supersedes,
+        "identity": {"agent": agent, "key_id": key_id},
+        "signature": {"algorithm": "ed25519", "value": ""},
+        "observed_at": observed_at,
+        "claim": {
+            "agent": agent,
+            "statement": f"Update {state_key} to v{version}",
+            "target": state_key,
+            "intervention": "automated protocol test",
+        },
+        "evidence": [
+            {
+                "type": "file",
+                "locator": evidence_locator,
+                "sha256": evidence_sha256,
+                "observed_at": observed_at,
+            }
+        ],
+        "verification": {
+            "verdict": verdict,
+            "gate_version": "world-change-gate/2026-09-20",
+            "verified_by": agent,
+            "before": "prev",
+            "after": "next",
+            "attribution": "direct test transition",
+            "durability": "committed in git",
+        },
+        "state": {
+            "key": state_key,
+            "value": state_value,
+            "version": version,
+            "previous_version": version - 1,
+        },
+        "receipt": {
+            "id": f"receipt-{tid}",
+            "transition_id": tid,
+            "summary": f"{state_key} -> v{version}",
+            "verified_by": agent,
+            "evidence_refs": [evidence_sha256] if evidence_sha256 else [],
+        },
+        "permissions": "reserved:v0.2",
+        "event": "reserved:v0.3",
+    }
+
+
+def _sign_file(priv_key: Path, json_path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(SCRIPTS_DIR / "sign.py"), "--key", str(priv_key), "--in", str(json_path)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _verify_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(SCRIPTS_DIR / "verify.py"), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _render_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(SCRIPTS_DIR / "render_state.py"), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _ci_cli(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(SCRIPTS_DIR / "ci_check.py"), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _git(cwd: Path, args: list[str]) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout
+
+
+class CanonicalTests(unittest.TestCase):
+    def test_utf16be_sort_and_signature_algorithm_bound(self) -> None:
+        # U+10000 in UTF-8 is F0 90 80 80, in UTF-16-BE is D8 00 DC 00 (< E0 00)
+        # UTF-16-BE puts \U00010000 BEFORE \uE000; UTF-8 code-point puts \uE000 first.
+        env = {
+            "signature": {"algorithm": "ed25519", "value": "ignored"},
+            "\uE000": 1,
+            "\U00010000": 2,
+        }
+        raw = canonical_bytes(env).decode("utf-8")
+        self.assertLess(raw.index('"signature"'), raw.index('"\U00010000"'))
+        self.assertLess(raw.index('"\U00010000"'), raw.index('"\uE000"'))
+        self.assertIn('"algorithm":"ed25519"', raw)
+        self.assertNotIn("ignored", raw)
+
+    def test_floats_forbidden(self) -> None:
+        env = {
+            "signature": {"algorithm": "ed25519", "value": ""},
+            "state": {"value": 1.5},
+        }
+        with self.assertRaises(ValueError):
+            canonical_bytes(env)
+
+
+class VerifyAndProjectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td_obj = tempfile.TemporaryDirectory()
+        self.root = Path(self.td_obj.name)
+        (self.root / "transitions").mkdir()
+        (self.root / "evidence").mkdir()
+        (self.root / "state").mkdir()
+        (self.root / "inbox" / "m").mkdir(parents=True)
+        (self.root / "inbox" / "other").mkdir(parents=True)
+
+        self.keys_dir = self.root / "_keys"
+        self.keys_dir.mkdir()
+        self.m_priv, self.m_pub = _gen_ed25519_keypair(self.keys_dir, "m")
+        self.o_priv, self.o_pub = _gen_ed25519_keypair(self.keys_dir, "other")
+
+        self.ev1 = self.root / "evidence" / "e1.txt"
+        self.ev1.write_text("evidence payload v1\n", encoding="utf-8")
+        self.ev1_sha = hashlib.sha256(self.ev1.read_bytes()).hexdigest()
+
+        self.ev2 = self.root / "evidence" / "e2.txt"
+        self.ev2.write_text("evidence payload v2\n", encoding="utf-8")
+        self.ev2_sha = hashlib.sha256(self.ev2.read_bytes()).hexdigest()
+
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+
+    def tearDown(self) -> None:
+        self.td_obj.cleanup()
+
+    def _create_signed_v1_v2(self) -> tuple[Path, Path]:
+        t1_path = self.root / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-001",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="accepted-v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+
+        t2_path = self.root / "transitions" / "t2.json"
+        t2 = _make_transition(
+            tid="t-002",
+            agent="other",
+            key_id="other-2026-01",
+            state_key="pilot/topic-1",
+            state_value="accepted-v2",
+            version=2,
+            supersedes="t-001",
+            verdict="VERIFIED_NO_CHANGE",
+            evidence_locator="evidence/e2.txt",
+            evidence_sha256=self.ev2_sha,
+        )
+        t2_path.write_text(json.dumps(t2), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, t2_path).returncode, 0)
+        return t1_path, t2_path
+
+    def test_positive_chain_projection_and_inconclusive(self) -> None:
+        _t1, t2 = self._create_signed_v1_v2()
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # Adding INCONCLUSIVE v3 supersedes t-002 must NOT overwrite v2 active state
+        t3_path = self.root / "transitions" / "t3.json"
+        t3 = _make_transition(
+            tid="t-003",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="inconclusive-v3",
+            version=3,
+            supersedes="t-002",
+            verdict="INCONCLUSIVE",
+            evidence_locator="evidence/e2.txt",
+            evidence_sha256=self.ev2_sha,
+        )
+        t3_path.write_text(json.dumps(t3), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t3_path).returncode, 0)
+
+        self.assertEqual(_verify_cli(["--as-of", "2026-11-24", str(t3_path)], self.root).returncode, 0)
+        self.assertEqual(_render_cli([], self.root).returncode, 0)
+        state_md = (self.root / "state" / "STATE.md").read_text(encoding="utf-8")
+        self.assertIn("accepted-v2", state_md)
+        self.assertIn("t-002", state_md)
+        self.assertNotIn("inconclusive-v3", state_md)
+        self.assertEqual(_render_cli(["--check"], self.root).returncode, 0)
+        self.assertEqual(t2.name, "t2.json")
+
+    def test_positive_github_blob_evidence_and_negative_invalid_blob(self) -> None:
+        t_path = self.root / "transitions" / "t_blob.json"
+        blob_sha = "a" * 40
+        blob_url = f"https://github.com/example-owner/agent-commons/blob/{'b' * 40}/README.md"
+        t_blob = _make_transition(
+            tid="t-blob-1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/blob-test",
+            state_value="ok",
+            version=1,
+        )
+        t_blob["evidence"] = [
+            {
+                "type": "github-blob",
+                "commit": "b" * 40,
+                "locator": blob_url,
+                "sha256": blob_sha,
+                "observed_at": "2026-11-24T12:00:00+08:00",
+            }
+        ]
+        t_blob["receipt"]["evidence_refs"] = [blob_url]
+        t_path.write_text(json.dumps(t_blob), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+        res_ok = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+
+        # Invalid github-blob URL should fail
+        t_blob["evidence"][0]["locator"] = "https://example.com/not-github"
+        t_blob["receipt"]["evidence_refs"] = ["https://example.com/not-github"]
+        t_path.write_text(json.dumps(t_blob), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+        res_bad = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("GitHub blob URL", res_bad.stdout)
+
+    def test_github_blob_ref_binding_rules(self) -> None:
+        t_path = self.root / "transitions" / "t_blob_bind.json"
+        full_commit = "b" * 40
+        short_commit = "b" * 7
+        blob_sha = "a" * 40
+
+        def run_case(commit_val: str, locator_val: str) -> subprocess.CompletedProcess[str]:
+            env = _make_transition(
+                tid="t-blob-bind",
+                agent="m",
+                key_id="m-2026-01",
+                state_key="pilot/blob-bind",
+                state_value="ok",
+                version=1,
+            )
+            env["evidence"] = [
+                {
+                    "type": "github-blob",
+                    "commit": commit_val,
+                    "locator": locator_val,
+                    "sha256": blob_sha,
+                    "observed_at": "2026-11-24T12:00:00+08:00",
+                }
+            ]
+            env["receipt"]["evidence_refs"] = [locator_val]
+            t_path.write_text(json.dumps(env), encoding="utf-8")
+            self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+            return _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+
+        # 7-char short commit prefix matching 40-char locator ref passes
+        ok_short = run_case(short_commit, f"https://github.com/example-owner/agent-commons/blob/{full_commit}/README.md")
+        self.assertEqual(ok_short.returncode, 0, ok_short.stdout)
+
+        # Mutable branch ref fails
+        bad_branch = run_case(full_commit, "https://github.com/example-owner/agent-commons/blob/main/README.md")
+        self.assertEqual(bad_branch.returncode, 1)
+        self.assertIn("未绑定到 commit", bad_branch.stdout)
+
+        # Mismatched 40-char commit fails
+        bad_mismatch = run_case(full_commit, f"https://github.com/example-owner/agent-commons/blob/{'c' * 40}/README.md")
+        self.assertEqual(bad_mismatch.returncode, 1)
+        self.assertIn("未绑定到 commit", bad_mismatch.stdout)
+
+    def test_github_blob_same_repo_git_object_and_shallow_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            origin_dir = Path(td) / "origin"
+            origin_dir.mkdir()
+            _git(origin_dir, ["init", "-b", "main"])
+            _git(origin_dir, ["config", "user.email", "test@example.com"])
+            _git(origin_dir, ["config", "user.name", "Test"])
+            (origin_dir / "transitions").mkdir()
+            (origin_dir / "state").mkdir()
+
+            sample = origin_dir / "sample.txt"
+            sample.write_text("v1 payload\n", encoding="utf-8")
+            _git(origin_dir, ["add", "."])
+            _git(origin_dir, ["commit", "-m", "c1"])
+            c1_sha = _git(origin_dir, ["rev-parse", "HEAD"]).strip()
+            c1_blob_sha = _git(origin_dir, ["rev-parse", f"{c1_sha}:sample.txt"]).strip()
+            c1_content_sha256 = hashlib.sha256(b"v1 payload\n").hexdigest()
+
+            (origin_dir / "extra.txt").write_text("v2\n", encoding="utf-8")
+            _git(origin_dir, ["add", "extra.txt"])
+            _git(origin_dir, ["commit", "-m", "c2"])
+
+            work_dir = Path(td) / "work"
+            _git(Path(td), ["clone", str(origin_dir), str(work_dir)])
+            _git(work_dir, ["remote", "set-url", "origin", "https://github.com/example-owner/agent-commons.git"])
+            _write_registry(
+                work_dir / "agents.yaml",
+                [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub)],
+            )
+
+            def run_in(repo: Path, locator: str, sha_val: str) -> subprocess.CompletedProcess[str]:
+                tp = repo / "transitions" / "t_git_blob.json"
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                env = _make_transition(
+                    tid="t-git-blob",
+                    agent="m",
+                    key_id="m-2026-01",
+                    state_key="pilot/git-blob",
+                    state_value="ok",
+                    version=1,
+                )
+                env["evidence"] = [
+                    {
+                        "type": "github-blob",
+                        "commit": c1_sha,
+                        "locator": locator,
+                        "sha256": sha_val,
+                        "observed_at": "2026-11-24T12:00:00+08:00",
+                    }
+                ]
+                env["receipt"]["evidence_refs"] = [locator]
+                tp.write_text(json.dumps(env), encoding="utf-8")
+                self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+                return _verify_cli(["--as-of", "2026-11-24", str(tp)], repo)
+
+            locator_ok = f"https://github.com/example-owner/agent-commons/blob/{c1_sha}/sample.txt"
+            self.assertEqual(run_in(work_dir, locator_ok, c1_blob_sha).returncode, 0)
+            self.assertEqual(run_in(work_dir, locator_ok, c1_content_sha256).returncode, 0)
+
+            res_bad_sha = run_in(work_dir, locator_ok, "f" * 40)
+            self.assertEqual(res_bad_sha.returncode, 1)
+            self.assertIn("blob SHA 不匹配", res_bad_sha.stdout)
+
+            res_missing = run_in(
+                work_dir,
+                f"https://github.com/example-owner/agent-commons/blob/{c1_sha}/missing.txt",
+                c1_blob_sha,
+            )
+            self.assertEqual(res_missing.returncode, 1)
+            self.assertIn("本地 git 中不存在", res_missing.stdout)
+
+            # External repo URL stays purely syntactic offline
+            res_ext = run_in(
+                work_dir,
+                f"https://github.com/otherorg/otherrepo/blob/{c1_sha}/sample.txt",
+                "f" * 40,
+            )
+            self.assertEqual(res_ext.returncode, 0, res_ext.stdout)
+
+            # Shallow clone (--depth 1) gracefully skips local git check with a warning
+            shallow_dir = Path(td) / "shallow"
+            _git(Path(td), ["clone", "--depth", "1", f"file://{origin_dir}", str(shallow_dir)])
+            _git(shallow_dir, ["remote", "set-url", "origin", "https://github.com/example-owner/agent-commons.git"])
+            _write_registry(
+                shallow_dir / "agents.yaml",
+                [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub)],
+            )
+            res_shallow = run_in(shallow_dir, locator_ok, c1_blob_sha)
+            self.assertEqual(res_shallow.returncode, 0, res_shallow.stdout + res_shallow.stderr)
+            self.assertIn("shallow git repository", res_shallow.stderr)
+
+    def test_historical_revoked_key_passes_all_when_not_new(self) -> None:
+        t1_path, _t2 = self._create_signed_v1_v2()
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m",
+                    github_user="example-owner",
+                    key_id="m-2026-01",
+                    pub_pem=self.m_pub,
+                    status="revoked",
+                ),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        # Historical verification succeeds
+        res_hist = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_hist.returncode, 0, res_hist.stdout)
+        # But treating t1 as new fails because key is revoked
+        res_new = _verify_cli(["--all", "--new-files", str(t1_path), "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_new.returncode, 1)
+        self.assertIn("revoked", res_new.stdout)
+
+    def test_negative_tampered_payload(self) -> None:
+        t1_path, _ = self._create_signed_v1_v2()
+        data = json.loads(t1_path.read_text(encoding="utf-8"))
+        data["state"]["value"] = "tampered"
+        t1_path.write_text(json.dumps(data), encoding="utf-8")
+        res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("验签未通过", res.stdout)
+
+    def test_negative_expired_key(self) -> None:
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m",
+                    github_user="example-owner",
+                    key_id="m-2026-01",
+                    pub_pem=self.m_pub,
+                    expires="2020-01-01",
+                )
+            ],
+        )
+        t1_path = self.root / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-exp",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("有效期", res.stdout)
+
+    def test_negative_pending_key(self) -> None:
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m",
+                    github_user="example-owner",
+                    key_id="m-2026-01",
+                    pub_pem=self.m_pub,
+                    status="pending",
+                )
+            ],
+        )
+        t1_path = self.root / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-pend",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("pending", res.stdout)
+
+    def test_negative_missing_scope_and_state_keys(self) -> None:
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m",
+                    github_user="example-owner",
+                    key_id="m-2026-01",
+                    pub_pem=self.m_pub,
+                    scope=["inbox/m/"],
+                )
+            ],
+        )
+        t1_path = self.root / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-scope",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("transitions/", res.stdout)
+
+        # Also verify state_keys restriction
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m",
+                    github_user="example-owner",
+                    key_id="m-2026-01",
+                    pub_pem=self.m_pub,
+                    state_keys=["pilot/allowed-only"],
+                )
+            ],
+        )
+        res2 = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("无权修改 state key", res2.stdout)
+
+    def test_negative_evidence_failures(self) -> None:
+        t1_path = self.root / "transitions" / "t1.json"
+
+        # 1. Empty evidence
+        t_empty = _make_transition(
+            tid="t-ev0",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t_empty["evidence"] = []
+        t1_path.write_text(json.dumps(t_empty), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res0 = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res0.returncode, 1)
+        self.assertIn("evidence", res0.stdout)
+
+        # 2. Wrong sha256
+        t_badsha = _make_transition(
+            tid="t-ev1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256="0" * 64,
+        )
+        t1_path.write_text(json.dumps(t_badsha), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res1 = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res1.returncode, 1)
+        self.assertIn("sha256 不匹配", res1.stdout)
+
+        # 3. Path traversal
+        (self.root / "outside.txt").write_text("secret\n", encoding="utf-8")
+        t_trav = _make_transition(
+            tid="t-ev2",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="../outside.txt",
+            evidence_sha256=hashlib.sha256(b"secret\n").hexdigest(),
+        )
+        t1_path.write_text(json.dumps(t_trav), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        res2 = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("穿越", res2.stdout)
+
+    def test_negative_chain_fake_supersedes_skipped_version_and_fork(self) -> None:
+        t1_path, _t2 = self._create_signed_v1_v2()
+
+        # Fake supersedes & skipped version
+        t_bad_path = self.root / "transitions" / "t3.json"
+        t_bad = _make_transition(
+            tid="t-jump",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v99",
+            version=99,
+            supersedes="non-existent-id",
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t_bad_path.write_text(json.dumps(t_bad), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_bad_path).returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t_bad_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("不存在", res.stdout)
+
+        # Forking supersedes (another transition superseding t-001)
+        t_bad_path.unlink()
+        t_fork_path = self.root / "transitions" / "t2b.json"
+        t_fork = _make_transition(
+            tid="t-fork",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/other-key",
+            state_value="fork",
+            version=2,
+            supersedes="t-001",
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+        )
+        t_fork_path.write_text(json.dumps(t_fork), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_fork_path).returncode, 0)
+        res2 = _verify_cli(["--as-of", "2026-11-24", str(t_fork_path)], self.root)
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("分叉", res2.stdout)
+        self.assertEqual(t1_path.name, "t1.json")
+
+    def test_negative_pr_author_mismatch(self) -> None:
+        t1_path, _ = self._create_signed_v1_v2()
+        res = _verify_cli(
+            ["--pr-author", "partner", "--as-of", "2026-11-24", str(t1_path)],
+            self.root,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("PR 作者", res.stdout)
+
+
+class CIGateGitIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td_obj = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.td_obj.name)
+        self.origin = self.base_dir / "origin.git"
+        self.work = self.base_dir / "work"
+        self.keys_dir = self.base_dir / "_keys"
+        self.keys_dir.mkdir()
+
+        self.m_priv, self.m_pub = _gen_ed25519_keypair(self.keys_dir, "m")
+        self.o_priv, self.o_pub = _gen_ed25519_keypair(self.keys_dir, "other")
+
+        subprocess.run(["git", "init", "--bare", str(self.origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(self.origin), str(self.work)], check=True, capture_output=True)
+        _git(self.work, ["config", "user.name", "Test Runner"])
+        _git(self.work, ["config", "user.email", "test@example.com"])
+        _git(self.work, ["checkout", "-b", "main"])
+
+        (self.work / "transitions").mkdir()
+        (self.work / "evidence").mkdir()
+        (self.work / "state").mkdir()
+        (self.work / "inbox").mkdir()
+        (self.work / "scripts").mkdir()
+        (self.work / ".github" / "workflows").mkdir(parents=True)
+
+        (self.work / "transitions" / "_TEMPLATE.json").write_text("{}\n", encoding="utf-8")
+        (self.work / "inbox" / "_TEMPLATE.md").write_text("---\nid: <uuid>\n---\n", encoding="utf-8")
+        (self.work / "scripts" / "dummy.py").write_text("print('ok')\n", encoding="utf-8")
+        (self.work / ".github" / "workflows" / "validate.yml").write_text("name: v\n", encoding="utf-8")
+
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", "base"])
+        _git(self.work, ["push", "-u", "origin", "main"])
+
+    def tearDown(self) -> None:
+        self.td_obj.cleanup()
+
+    def _new_branch(self, name: str) -> None:
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["checkout", "-b", name])
+
+    def _commit_all(self, msg: str = "pr change") -> None:
+        _git(self.work, ["add", "-A"])
+        _git(self.work, ["commit", "-m", msg])
+
+    def test_valid_inbox_and_valid_transition_prs_pass(self) -> None:
+        # PR 1: inbox 提问 (without evidence) + 证据 (with evidence & unquoted ISO time)
+        self._new_branch("pr-inbox")
+        (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "other" / "2026-11-24-q1.md").write_text(
+            "---\nid: msg-1\nfrom: other\nto: m\ntime: 2026-11-24T12:00:00+08:00\ntype: 提问\n---\nQuestion?\n",
+            encoding="utf-8",
+        )
+        (self.work / "inbox" / "other" / "2026-11-24-e1.md").write_text(
+            "---\nid: msg-2\nfrom: other\nto: m\ntime: '2026-11-24T12:05:00+08:00'\ntype: 证据\nevidence:\n  - evidence/e1.txt\n---\nProof.\n",
+            encoding="utf-8",
+        )
+        self._commit_all("inbox messages")
+        res_in = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_in.returncode, 0, res_in.stdout + res_in.stderr)
+
+        # PR 2: evidence + signed transition + deterministic STATE.md
+        self._new_branch("pr-transition")
+        ev = self.work / "evidence" / "e1.txt"
+        ev.write_text("real proof\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        t1_path = self.work / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-ci-1",
+            agent="other",
+            key_id="other-2026-01",
+            state_key="pilot/topic-1",
+            state_value="done",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=ev_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, t1_path).returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("valid transition")
+        res_tr = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_tr.returncode, 0, res_tr.stdout + res_tr.stderr)
+
+        # Simulate merge to main & push check
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "pr-transition", "-m", "merge t1"])
+        _git(self.work, ["push", "origin", "main"])
+        res_push = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_push.returncode, 0, res_push.stdout + res_push.stderr)
+
+    def test_attack_non_owner_tampering_agents_yaml_and_scripts(self) -> None:
+        # Attack 1: partner tries to add evil key in agents.yaml and sign with it in same PR
+        self._new_branch("atk-agents")
+        evil_priv, evil_pub = _gen_ed25519_keypair(self.keys_dir, "evil")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=evil_pub),
+            ],
+        )
+        self._commit_all("tamper agents")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("无权修改受保护治理文件", res.stdout)
+        self.assertTrue(evil_priv.exists())
+
+        # Attack 2: partner touches scripts/ or .github/
+        self._new_branch("atk-scripts")
+        (self.work / "scripts" / "dummy.py").write_text("print('pwned')\n", encoding="utf-8")
+        self._commit_all("tamper scripts")
+        res2 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("无权修改受保护治理文件", res2.stdout)
+
+    def test_attack_modify_or_delete_historical_transition(self) -> None:
+        # Commit t1 to main first
+        self._new_branch("seed-t1")
+        ev = self.work / "evidence" / "e1.txt"
+        ev.write_text("proof\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        t1_path = self.work / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-hist-1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=ev_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("seed t1")
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "seed-t1"])
+        _git(self.work, ["push", "origin", "main"])
+
+        # Attack: delete historical transition
+        self._new_branch("atk-del")
+        t1_path.unlink()
+        self._commit_all("delete t1")
+        res_del = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_del.returncode, 1)
+        self.assertIn("append-only", res_del.stdout)
+
+        # Attack: modify historical transition (even re-signed!)
+        self._new_branch("atk-mod")
+        t1_mod = json.loads(t1_path.read_text(encoding="utf-8"))
+        t1_mod["claim"]["statement"] = "rewritten history"
+        t1_path.write_text(json.dumps(t1_mod), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        self._commit_all("modify t1")
+        res_mod = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_mod.returncode, 1)
+        self.assertIn("append-only", res_mod.stdout)
+
+    def test_attack_manual_state_edit_and_template_bypass(self) -> None:
+        # Attack 1: manual STATE.md edit alone
+        self._new_branch("atk-state-only")
+        (self.work / "state" / "STATE.md").write_text("# forged\n", encoding="utf-8")
+        self._commit_all("forge state")
+        res1 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res1.returncode, 1)
+        self.assertIn("禁止手工编辑", res1.stdout)
+
+        # Attack 2: edit _TEMPLATE.json + STATE.md
+        self._new_branch("atk-template-bypass")
+        (self.work / "transitions" / "_TEMPLATE.json").write_text('{"x":1}\n', encoding="utf-8")
+        (self.work / "state" / "STATE.md").write_text("# forged via template\n", encoding="utf-8")
+        self._commit_all("forge via template")
+        res2 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("禁止手工编辑", res2.stdout)
+
+        # Attack 3: valid transition + unrelated forged row in STATE.md
+        self._new_branch("atk-piggyback-state")
+        ev = self.work / "evidence" / "e1.txt"
+        ev.write_text("proof\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        t1_path = self.work / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-piggy-1",
+            agent="other",
+            key_id="other-2026-01",
+            state_key="pilot/topic-1",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=ev_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, t1_path).returncode, 0)
+        valid_md = render_state_markdown(self.work / "transitions")
+        (self.work / "state" / "STATE.md").write_text(valid_md + "| rogue | x | 1 | VERIFIED_CHANGE | fake | other | now |\n", encoding="utf-8")
+        self._commit_all("piggyback state")
+        res3 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res3.returncode, 1)
+        self.assertIn("禁止手工编辑", res3.stdout)
+
+    def test_attack_inbox_cross_agent_and_unverified_evidence_claim(self) -> None:
+        # Attack 1: partner writes inside inbox/m/
+        self._new_branch("atk-inbox-cross")
+        (self.work / "inbox" / "m").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "m" / "2026-11-24-spoof.md").write_text(
+            "---\nid: msg-spoof\nfrom: m\nto: other\ntime: 2026-11-24T12:00:00+08:00\ntype: 提问\n---\nhi\n",
+            encoding="utf-8",
+        )
+        self._commit_all("cross inbox")
+        res1 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res1.returncode, 1)
+        self.assertIn("inbox 越权", res1.stdout)
+
+        # Attack 2: partner submits type: 证据 with empty/placeholder evidence (PILOT Test 3)
+        self._new_branch("atk-inbox-no-evidence")
+        (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "other" / "2026-11-24-unsourced.md").write_text(
+            "---\nid: msg-bad-ev\nfrom: other\nto: m\ntime: 2026-11-24T12:00:00+08:00\ntype: 证据\nevidence:\n  - <请填证据>\n---\n我断言某事实成立。\n",
+            encoding="utf-8",
+        )
+        self._commit_all("unsourced evidence claim")
+        res2 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("禁止无来源断言", res2.stdout)
+
+    def test_registry_multi_key_same_user_allowed_and_cross_user_rejected(self) -> None:
+        _, m2_pub = _gen_ed25519_keypair(self.keys_dir, "m2")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-02", pub_pem=m2_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        res_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        # Cross-user hijacking of same active agent_id must be rejected
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="m", github_user="intruder", key_id="m-2026-02", pub_pem=m2_pub),
+            ],
+        )
+        res_bad = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("绑定了不同的 github_user", res_bad.stdout)
+
+    def _seed_referenced_evidence_main(self) -> tuple[Path, Path]:
+        self._new_branch("seed-ev")
+        ev_ref = self.work / "evidence" / "e1.txt"
+        ev_ref.write_text("line1\nline2\nline3\nline4\nreferenced proof payload\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev_ref.read_bytes()).hexdigest()
+
+        ev_unref = self.work / "evidence" / "unref.txt"
+        ev_unref.write_text("unreferenced draft note\n", encoding="utf-8")
+
+        (self.work / "doc").mkdir(exist_ok=True)
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n", encoding="utf-8")
+
+        t1_path = self.work / "transitions" / "t1.json"
+        t1 = _make_transition(
+            tid="t-evseed-1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/topic-ev",
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=ev_sha,
+        )
+        t1_path.write_text(json.dumps(t1), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("seed referenced and unreferenced evidence")
+        _git(self.work, ["checkout", "main"])
+        _git(self.work, ["merge", "--no-ff", "seed-ev", "-m", "merge seed"])
+        _git(self.work, ["push", "origin", "main"])
+        return ev_ref, ev_unref
+
+    def test_referenced_evidence_append_only_blocks_modify_delete_rename(self) -> None:
+        ev_ref, _ = self._seed_referenced_evidence_main()
+
+        # Modify referenced evidence
+        self._new_branch("atk-ev-mod")
+        ev_ref.write_text("tampered\n", encoding="utf-8")
+        self._commit_all("modify referenced evidence")
+        res_m = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_m.returncode, 1)
+        self.assertIn("evidence/ 已被 transition 引用", res_m.stdout)
+
+        # Delete referenced evidence
+        self._new_branch("atk-ev-del")
+        ev_ref.unlink()
+        self._commit_all("delete referenced evidence")
+        res_d = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_d.returncode, 1)
+        self.assertIn("evidence/ 已被 transition 引用", res_d.stdout)
+
+        # Rename referenced evidence (R100)
+        self._new_branch("atk-ev-ren")
+        shutil.move(str(ev_ref), str(self.work / "evidence" / "e1_renamed.txt"))
+        self._commit_all("rename referenced evidence")
+        diff_ns = _git(self.work, ["diff", "--name-status", "origin/main...HEAD", "--", "evidence/"])
+        self.assertTrue(diff_ns.startswith("R"), diff_ns)
+        res_r = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_r.returncode, 1)
+        self.assertIn("evidence/ 已被 transition 引用", res_r.stdout)
+
+    def test_unreferenced_and_new_evidence_allowed(self) -> None:
+        _, ev_unref = self._seed_referenced_evidence_main()
+
+        # Modify unreferenced evidence -> allowed
+        self._new_branch("ok-unref-mod")
+        ev_unref.write_text("updated draft note\n", encoding="utf-8")
+        self._commit_all("modify unreferenced")
+        res_um = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_um.returncode, 0, res_um.stdout + res_um.stderr)
+
+        # Delete unreferenced evidence -> allowed
+        self._new_branch("ok-unref-del")
+        ev_unref.unlink()
+        self._commit_all("delete unreferenced")
+        res_ud = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_ud.returncode, 0, res_ud.stdout + res_ud.stderr)
+
+        # Add standalone new evidence (A) -> allowed
+        self._new_branch("ok-new-standalone")
+        (self.work / "evidence" / "standalone.txt").write_text("new file\n", encoding="utf-8")
+        self._commit_all("add standalone evidence")
+        res_sa = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_sa.returncode, 0, res_sa.stdout + res_sa.stderr)
+
+        # Add new evidence (A) + new transition referencing it in same PR -> allowed
+        self._new_branch("ok-new-with-transition")
+        ev2 = self.work / "evidence" / "e2.txt"
+        ev2.write_text("evidence v2\n", encoding="utf-8")
+        ev2_sha = hashlib.sha256(ev2.read_bytes()).hexdigest()
+        t2_path = self.work / "transitions" / "t2.json"
+        t2 = _make_transition(
+            tid="t-evseed-2",
+            agent="other",
+            key_id="other-2026-01",
+            state_key="pilot/topic-ev",
+            state_value="v2",
+            version=2,
+            supersedes="t-evseed-1",
+            evidence_locator="evidence/e2.txt",
+            evidence_sha256=ev2_sha,
+        )
+        t2_path.write_text(json.dumps(t2), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, t2_path).returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("add evidence + transition v2")
+        res_tr = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_tr.returncode, 0, res_tr.stdout + res_tr.stderr)
+
+    def test_referenced_evidence_owner_decision_ledger_exception_only(self) -> None:
+        ev_ref, _ = self._seed_referenced_evidence_main()
+
+        # Non-owner modifying referenced evidence WITH DECISION_LEDGER.md -> still rejected at diff gate
+        self._new_branch("atk-nonowner-ledger")
+        ev_ref.write_text("redacted by partner\n", encoding="utf-8")
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n| D-1 |\n", encoding="utf-8")
+        self._commit_all("non-owner ledger edit")
+        res_no = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_no.returncode, 1)
+        self.assertIn("evidence/ 已被 transition 引用", res_no.stdout)
+
+        # Owner modifying referenced evidence WITHOUT DECISION_LEDGER.md -> rejected at diff gate
+        self._new_branch("atk-owner-no-ledger")
+        ev_ref.write_text("redacted without ledger\n", encoding="utf-8")
+        self._commit_all("owner no ledger")
+        res_onl = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_onl.returncode, 1)
+        self.assertIn("evidence/ 已被 transition 引用", res_onl.stdout)
+
+        # Owner modifying referenced evidence WITH DECISION_LEDGER.md -> passes diff gate (exempted=1),
+        # while verify.py _validate_evidence() backstop remains intact (sha256 check still runs).
+        self._new_branch("ok-owner-with-ledger")
+        ev_ref.write_text("redacted sensitive line\n", encoding="utf-8")
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n| D-99 | redact |\n", encoding="utf-8")
+        self._commit_all("owner redact with ledger")
+        exempted = ci_check.validate_evidence_append_only(
+            repo_root=self.work,
+            base_target="origin/main",
+            diff_range="origin/main...HEAD",
+            added_transitions=[],
+            changed_files=["doc/DECISION_LEDGER.md", "evidence/e1.txt"],
+            pr_author="example-owner",
+            repo_owner="example-owner",
+        )
+        self.assertEqual(exempted, 1)
+        res_full = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_full.returncode, 1)
+        self.assertIn("sha256 不匹配", res_full.stdout)
+        self.assertNotIn("evidence/ 已被 transition 引用", res_full.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

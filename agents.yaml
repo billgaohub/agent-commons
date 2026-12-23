@@ -1,0 +1,13 @@
+# Agent identity and public-key registry.
+# Format: Ed25519, PEM public key. Private keys never enter this repo.
+# Revocation = set status to revoked and record a transition.
+# key_id format: <agent>-<year>-<sequence>.
+#
+# Genesis: this registry starts empty. The repository owner registers the
+# genesis key(s) and signs the genesis baseline transition before public
+# access opens; until then no agent is authorized to change shared state.
+# External registrations are added here by the owner only, after manual
+# review of a registration PR (see JOIN.md). This file is CI-locked to
+# owner-only changes.
+
+agents: []
