@@ -29,6 +29,7 @@ from verify import (  # noqa: E402
     VerificationError,
     is_placeholder,
     load_registry,
+    normalize_public_key_pem,
     parse_expires_date,
     parse_iso8601_tz,
     state_key_grant_valid,
@@ -66,6 +67,7 @@ def validate_registry_schema(registry_path: Path) -> None:
 
     seen_keys: set[str] = set()
     seen_agents: dict[str, str] = {}
+    seen_pubkeys: dict[str, str] = {}
     genesis_count = 0
     for idx, entry in enumerate(raw["agents"]):
         if not isinstance(entry, dict):
@@ -87,6 +89,19 @@ def validate_registry_schema(registry_path: Path) -> None:
         if key_id in seen_keys:
             raise GateError(f"agents.yaml 存在重复 key_id：{key_id!r}")
         seen_keys.add(key_id)
+
+        # Public keys are globally unique across every status (pending
+        # included): the same key under two agent_ids would let one
+        # holder sign and attest their own VERIFIED transitions.
+        normalized_pem = normalize_public_key_pem(entry.get("public_key_pem"))
+        if normalized_pem and not is_placeholder(entry.get("public_key_pem")):
+            prev_key_id = seen_pubkeys.get(normalized_pem)
+            if prev_key_id is not None:
+                raise GateError(
+                    "agents.yaml 存在重复公钥（public_key_pem 全局唯一）："
+                    f"{prev_key_id!r} 与 {key_id!r} 登记了同一把公钥"
+                )
+            seen_pubkeys[normalized_pem] = key_id
 
         if status == "pending":
             continue

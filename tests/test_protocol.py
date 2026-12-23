@@ -885,6 +885,50 @@ class VerifyAndProjectionTests(unittest.TestCase):
         self.assertEqual(res_digest.returncode, 1)
         self.assertIn("transition_digest 不匹配", res_digest.stdout)
 
+    def test_attestation_same_github_user_or_same_pubkey_blocked(self) -> None:
+        # Same person, two agent_ids, same github_user (case variant):
+        # mutual attestation must not count as independent verification.
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="Example-Owner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        t_same_user = self._signed_verified()
+        self.assertEqual(_attest_file(self.o_priv, t_same_user, "other", "other-2026-01").returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t_same_user)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("github_user 相同", res.stdout)
+
+        # Different github_user but the attester registered the signer's
+        # very public key: same key holder, blocked as self-verification.
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.m_pub),
+            ],
+        )
+        t_same_key = self._signed_verified()
+        self.assertEqual(_attest_file(self.m_priv, t_same_key, "other", "other-2026-01").returncode, 0)
+        res_key = _verify_cli(["--as-of", "2026-11-24", str(t_same_key)], self.root)
+        self.assertEqual(res_key.returncode, 1)
+        self.assertIn("公钥相同", res_key.stdout)
+
+        # Distinct github_user and distinct key: normal path still passes.
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        t_ok = self._signed_verified()
+        self.assertEqual(_attest_file(self.o_priv, t_ok, "other", "other-2026-01").returncode, 0)
+        res_ok = _verify_cli(["--as-of", "2026-11-24", str(t_ok)], self.root)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+
     def test_historical_state_keys_grandfathered_when_registry_predates_grants(self) -> None:
         self._create_signed_v1_v2()
         entries = [
@@ -1300,6 +1344,35 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         res_bad = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
         self.assertEqual(res_bad.returncode, 1)
         self.assertIn("绑定了不同的 github_user", res_bad.stdout)
+
+    def test_registry_duplicate_public_key_rejected(self) -> None:
+        # Same public key under a second agent_id, whitespace-rewrapped
+        # and still pending: globally unique, rejected either way.
+        rewrapped = self.m_pub.replace("\n", "  \n\n")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(
+                    agent_id="other", github_user="partner", key_id="other-2026-01",
+                    pub_pem=rewrapped, status="pending",
+                ),
+            ],
+        )
+        res = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("重复公钥", res.stdout)
+
+        # Distinct keys (normal path) still pass.
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        res_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
     def _seed_referenced_evidence_main(self) -> tuple[Path, Path]:
         self._new_branch("seed-ev")

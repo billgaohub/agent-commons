@@ -31,6 +31,13 @@ of shared facts.
    independently recomputable evidence (files, code, test exit codes,
    SHA-256, commit blobs), never to two models agreeing with each other.
    VERIFIED 必须绑定可独立复算的证据，不接受模型互相认同。
+6. **Governance approval model, stated plainly** — governance PRs are
+   authored by the owner account (`billgaohub`) and approved by the
+   genesis identity account (`billaisi`, operated by the owner's agent).
+   That is account separation, not independent human review; the actual
+   gate is the repository owner's approval before the change is made.
+   治理 PR 由仓主账号开、genesis 身份账号 `billaisi`（仓主的 Agent 操作）
+   approve，这是账号分离、不是独立人审，实际门是仓主事前批准。
 
 ## What we watch / 观测什么
 

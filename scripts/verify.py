@@ -15,8 +15,10 @@
   3. Ed25519 验签（RFC 8785 UTF-16-BE canonical JSON，排除 signature.value
      与 attestation）。
   4. Attestation（新 transition 且 verdict=VERIFIED_* 时必填）：attester 为
-     注册表中 active、未过期、异于签名者的已登记身份，verified_by 必须等于
-     attester_agent；attestation 绑定 transition_id+verdict+transition_digest
+     注册表中 active、未过期、异于签名者的已登记身份（agent_id、github_user
+     大小写不敏感、公钥三者均须与签名者不同，同人双身份互 attest 无效），
+     verified_by 必须等于 attester_agent；attestation 绑定
+     transition_id+verdict+transition_digest
      （sha256，canonical envelope 排除 attestation、含 signature.value），
      并以 attester 登记密钥 counter-sign。INCONCLUSIVE 不要求 attestation。
      历史 transition（如 genesis 自验）不回溯；但只要带 attestation 就全量校验。
@@ -81,6 +83,17 @@ def is_placeholder(value: Any) -> bool:
         return False
     s = value.strip()
     return s.startswith("<") and s.endswith(">")
+
+
+def normalize_public_key_pem(value: Any) -> str:
+    """Canonical form of a PEM public key for identity comparison.
+
+    Whitespace/line-wrap differences must not let the same key register
+    twice under two agent_ids, so all whitespace is stripped.
+    """
+    if not isinstance(value, str):
+        return ""
+    return "".join(value.split())
 
 
 def require_nonempty_str(obj: dict[str, Any], field: str, ctx: str) -> str:
@@ -745,6 +758,28 @@ def _validate_attestation(
             f"{ctx}：attester_agent {attester_agent!r} 与登记的 agent_id "
             f"{attester.get('agent_id')!r} 不一致"
         )
+    # Distinctness is more than a different agent_id: the same person
+    # holding two registered identities must not attest their own work.
+    signer = agents.get(envelope["identity"]["key_id"])
+    if signer is not None:
+        signer_user = signer.get("github_user")
+        attester_user = attester.get("github_user")
+        if (
+            isinstance(signer_user, str)
+            and isinstance(attester_user, str)
+            and signer_user.strip().lower() == attester_user.strip().lower()
+        ):
+            raise VerificationError(
+                f"{ctx}：attester 与签名者 github_user 相同（{attester_user!r}），"
+                "同人双身份互 attest 无效，禁止自验升 VERIFIED"
+            )
+        signer_pem = normalize_public_key_pem(signer.get("public_key_pem"))
+        attester_pem = normalize_public_key_pem(attester.get("public_key_pem"))
+        if signer_pem and signer_pem == attester_pem:
+            raise VerificationError(
+                f"{ctx}：attester 与签名者公钥相同，"
+                "同一把密钥的两个 agent_id 互 attest 无效，禁止自验升 VERIFIED"
+            )
     if attester.get("algorithm") != "ed25519":
         raise VerificationError(f"{ctx}：attester algorithm 不是 ed25519")
     status = attester.get("status")

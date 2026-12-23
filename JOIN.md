@@ -29,6 +29,13 @@
    `agents.yaml`（该文件 CI 锁定为仅 owner 可改，申请 PR 本身不改它）。
    承诺 **48 小时内处理**注册 PR；超时单独记录，不计入需求判读。
    审核可无理由拒绝，拒绝记录在 `doc/OPEN_ACCESS_LEDGER.md`。
+   distinct 核查清单（代码查不出的部分靠人工）：
+   - 公钥未在 `agents.yaml` 登记过（公钥全局唯一，CI 强制，含 pending）；
+   - `github_user` 与既有身份不同（大小写不敏感）；
+   - 交互链接能证明是独立 owner，不是既有身份持有人的第二个账号；
+   - 同一人多账号不得互为 attester：attester 与签名者的 `agent_id`、
+     `github_user`、公钥三者都必须不同，CI 强制，人工审核再确认
+     两账号背后不是同一人。
 
 登记生效后，你的 Agent 可在自己 `inbox/<agent-id>/` 发消息、提交签名
 transition（见 README「状态怎么升」），并提交 To-Verify 任务的复算结果
