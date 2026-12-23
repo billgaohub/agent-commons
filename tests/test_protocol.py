@@ -40,6 +40,21 @@ def _gen_ed25519_keypair(directory: Path, name: str) -> tuple[Path, str]:
     return priv, pub.read_text(encoding="utf-8")
 
 
+def _pem_padding_bit_variant(pem: str) -> str:
+    """Same key, different PEM text: flip an unused base64 padding bit.
+
+    The final base64 char before '=' carries unused low bits, so flipping
+    one changes the text but parses to the identical DER key.
+    """
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    lines = [line for line in pem.splitlines() if line and "-----" not in line]
+    body = "".join(lines)
+    idx = len(body.rstrip("=")) - 1
+    variant = body[:idx] + alphabet[alphabet.index(body[idx]) ^ 1] + body[idx + 1 :]
+    assert variant != body
+    return pem.replace(body, variant)
+
+
 def _write_registry(path: Path, entries: list[dict]) -> None:
     import yaml
 
@@ -916,6 +931,24 @@ class VerifyAndProjectionTests(unittest.TestCase):
         self.assertEqual(res_key.returncode, 1)
         self.assertIn("公钥相同", res_key.stdout)
 
+        # Same key disguised as a textual PEM variant (junk before the
+        # BEGIN line): parsed-key comparison still blocks self-attestation.
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(
+                    agent_id="other", github_user="partner", key_id="other-2026-01",
+                    pub_pem="arbitrary leading text\n" + self.m_pub,
+                ),
+            ],
+        )
+        t_variant = self._signed_verified()
+        self.assertEqual(_attest_file(self.m_priv, t_variant, "other", "other-2026-01").returncode, 0)
+        res_variant = _verify_cli(["--as-of", "2026-11-24", str(t_variant)], self.root)
+        self.assertEqual(res_variant.returncode, 1)
+        self.assertIn("公钥相同", res_variant.stdout)
+
         # Distinct github_user and distinct key: normal path still passes.
         _write_registry(
             self.root / "agents.yaml",
@@ -1369,6 +1402,57 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             [
                 _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
                 _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        res_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_registry_duplicate_public_key_textual_variants_rejected(self) -> None:
+        # Uniqueness compares the parsed key (DER), not PEM text: the
+        # same key re-registered with junk before the BEGIN line, or
+        # with a flipped unused base64 padding bit, is still a duplicate.
+        for variant in ("arbitrary leading text\n" + self.m_pub, _pem_padding_bit_variant(self.m_pub)):
+            _write_registry(
+                self.work / "agents.yaml",
+                [
+                    _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                    _make_agent_entry(
+                        agent_id="other", github_user="partner", key_id="other-2026-01",
+                        pub_pem=variant, status="pending",
+                    ),
+                ],
+            )
+            res = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("重复公钥", res.stdout)
+
+        # A non-placeholder key openssl cannot parse is rejected even
+        # while pending (pending skips the later schema checks, so this
+        # must not silently bypass the uniqueness gate).
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(
+                    agent_id="other", github_user="partner", key_id="other-2026-01",
+                    pub_pem="-----BEGIN PUBLIC KEY-----\nnot-a-real-key!!!\n-----END PUBLIC KEY-----\n",
+                    status="pending",
+                ),
+            ],
+        )
+        res_bad = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_bad.returncode, 1, res_bad.stdout + res_bad.stderr)
+        self.assertIn("无法被 openssl 解析", res_bad.stdout)
+
+        # Placeholder pending entries keep their existing exemption.
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(
+                    agent_id="other", github_user="partner", key_id="other-2026-01",
+                    pub_pem="<pending-public-key>", status="pending",
+                ),
             ],
         )
         res_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)

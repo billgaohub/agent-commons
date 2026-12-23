@@ -88,12 +88,37 @@ def is_placeholder(value: Any) -> bool:
 def normalize_public_key_pem(value: Any) -> str:
     """Canonical form of a PEM public key for identity comparison.
 
-    Whitespace/line-wrap differences must not let the same key register
-    twice under two agent_ids, so all whitespace is stripped.
+    Compare the parsed key (DER hex), not the PEM text: textual variants
+    of the same key -- rewrapping, arbitrary text before the BEGIN line
+    (which openssl tolerates), or flipping unused base64 padding bits --
+    must not let one key register twice under two agent_ids.
+
+    Returns "" for non-strings, placeholders, and unparseable values;
+    callers must treat a non-placeholder value that fails to parse as an
+    error, not silently skip the uniqueness check.
     """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or is_placeholder(value):
         return ""
-    return "".join(value.split())
+    # Rebuild a clean PEM block first: openssl rejects some whitespace
+    # rewrappings (e.g. blank lines around the body) that must still
+    # compare equal to the original key, not slip past as unparseable.
+    match = re.search(
+        r"-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----",
+        value,
+        re.DOTALL,
+    )
+    if match is None:
+        return ""
+    body = "".join(match.group(1).split())
+    clean_pem = f"-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n"
+    res = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=clean_pem.encode("utf-8"),
+        capture_output=True,
+    )
+    if res.returncode != 0 or not res.stdout:
+        return ""
+    return res.stdout.hex()
 
 
 def require_nonempty_str(obj: dict[str, Any], field: str, ctx: str) -> str:

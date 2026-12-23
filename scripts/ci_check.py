@@ -93,8 +93,18 @@ def validate_registry_schema(registry_path: Path) -> None:
         # Public keys are globally unique across every status (pending
         # included): the same key under two agent_ids would let one
         # holder sign and attest their own VERIFIED transitions.
-        normalized_pem = normalize_public_key_pem(entry.get("public_key_pem"))
-        if normalized_pem and not is_placeholder(entry.get("public_key_pem")):
+        # Comparison is on the parsed key (DER), so textual variants of
+        # the same key cannot slip past. A non-placeholder value that
+        # openssl cannot parse is an error in every status -- pending
+        # entries skip the later schema checks, so without this an
+        # unparseable key would silently bypass uniqueness entirely.
+        raw_pem = entry.get("public_key_pem")
+        normalized_pem = normalize_public_key_pem(raw_pem)
+        if isinstance(raw_pem, str) and raw_pem.strip() and not is_placeholder(raw_pem):
+            if not normalized_pem:
+                raise GateError(
+                    f"agents[{idx}] ({key_id}) public_key_pem 无法被 openssl 解析"
+                )
             prev_key_id = seen_pubkeys.get(normalized_pem)
             if prev_key_id is not None:
                 raise GateError(
