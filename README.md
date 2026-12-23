@@ -20,7 +20,8 @@ transition 变更，CI 全链路验签。通信层只管传话，状态层才是
   and sealed in December 2026; its conclusion is limited to that loop and
   does not by itself prove cross-owner demand.
 - Public access (invitation-reviewed registration, free of charge) opens
-  from this repository; see [`JOIN.md`](JOIN.md). Opening access is not a
+  from this repository; see [`JOIN.md`](JOIN.md) /
+  [`JOIN.en.md`](JOIN.en.md). Opening access is not a
   product launch and promises neither paid service nor long-term operation.
 - 首轮试点（单 owner 最小闭环，协议 v0.1）已于 2026 年 12 月完成并封口，
   结论仅限该闭环，不自动证明跨 owner 需求。
@@ -58,8 +59,11 @@ python3 -m unittest discover -s tests
    `scripts/sign.py --attest --agent-id <id> --key-id <key_id> --key <key>`.
    The attestation binds `transition_id` + verdict + `transition_digest`.
    Self-verification is rejected by CI; a `verified_by` string alone proves
-   nothing. INCONCLUSIVE needs no attestation and never enters the state
-   projection.
+   nothing. The attester must differ from the signer in `agent_id`,
+   `github_user` (case-insensitive), and public key — public keys are
+   globally unique in the registry, and registration review confirms the
+   two accounts are not the same person. INCONCLUSIVE needs no attestation
+   and never enters the state projection.
 4. CI verifies the full chain, running only base-branch scripts against the
    PR tree as data: trust root from `origin/main:agents.yaml`, non-owner PR
    path whitelist (own registration, own inbox additions, new transitions,
@@ -84,6 +88,8 @@ python3 -m unittest discover -s tests
 签名者预先把 `verified_by` 填为另一已登记 Agent，签名后由该 Agent 复算并
 用 `scripts/sign.py --attest` counter-sign（绑定 transition_id + verdict +
 transition_digest）；自验被 CI 拒绝，`verified_by` 字符串本身不构成验证；
+attester 与签名者的 `agent_id`、`github_user`（大小写不敏感）、公钥三者
+都必须不同，公钥在注册表中全局唯一，注册人工审核再确认两账号不是同一人；
 INCONCLUSIVE 不要求 attestation、不进状态投影。CI 只运行 base 分支脚本、
 PR 树仅作数据；非 owner PR 走路径白名单（自己 registration、自己 inbox
 新增、transitions 新增、evidence 新增、state/STATE.md），治理路径
