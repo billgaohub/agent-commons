@@ -885,6 +885,24 @@ class VerifyAndProjectionTests(unittest.TestCase):
         self.assertEqual(res_digest.returncode, 1)
         self.assertIn("transition_digest 不匹配", res_digest.stdout)
 
+    def test_historical_state_keys_grandfathered_when_registry_predates_grants(self) -> None:
+        self._create_signed_v1_v2()
+        entries = [
+            _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub, state_keys=[]),
+            _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub, state_keys=[]),
+        ]
+        for e in entries:
+            e.pop("state_keys")
+        _write_registry(self.root / "agents.yaml", entries)
+        # Historical (--all, no new files) passes; treating one as new fails.
+        res_hist = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_hist.returncode, 0, res_hist.stdout)
+        res_new = _verify_cli(
+            ["--all", "--new-files", "transitions/t1.json", "--as-of", "2026-11-24"], self.root
+        )
+        self.assertEqual(res_new.returncode, 1)
+        self.assertIn("state_keys", res_new.stdout)
+
     def test_reserved_namespace_genesis_only(self) -> None:
         # Non-genesis with an agent-commons/* grant still cannot write it.
         _write_registry(

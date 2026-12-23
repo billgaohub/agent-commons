@@ -553,21 +553,26 @@ def _validate_registry_and_crypto(
         raise VerificationError(f"{label}：agent {agent_id!r} 未获 'transitions/' 写入授权（scope={scope!r}）")
 
     state_key = envelope["state"]["key"]
-    grants = validate_state_keys_grants(agent, agent_id, label)
-    if (
-        state_key == RESERVED_STATE_PREFIX
-        or state_key.startswith(RESERVED_STATE_PREFIX + "/")
-    ) and agent.get("role") != "genesis":
-        raise VerificationError(
-            f"{label}：state key {state_key!r} 属保留命名空间 "
-            f"{RESERVED_STATE_PREFIX}/*，仅 role=genesis 可写"
-            f"（agent {agent_id!r} role={agent.get('role')!r}）"
-        )
-    if not state_key_allowed(grants, state_key):
-        raise VerificationError(
-            f"{label}：agent {agent_id!r} 无权修改 state key {state_key!r}"
-            f"（state_keys 授权={grants!r}）"
-        )
+    # state_keys is mandatory for new transitions. Historical transitions are
+    # grandfathered when the registry predates grants (bootstrap: the PR that
+    # introduces state_keys is checked against the base registry); once grants
+    # exist in the registry, historical records are checked against them too.
+    if is_new or agent.get("state_keys") is not None:
+        grants = validate_state_keys_grants(agent, agent_id, label)
+        if (
+            state_key == RESERVED_STATE_PREFIX
+            or state_key.startswith(RESERVED_STATE_PREFIX + "/")
+        ) and agent.get("role") != "genesis":
+            raise VerificationError(
+                f"{label}：state key {state_key!r} 属保留命名空间 "
+                f"{RESERVED_STATE_PREFIX}/*，仅 role=genesis 可写"
+                f"（agent {agent_id!r} role={agent.get('role')!r}）"
+            )
+        if not state_key_allowed(grants, state_key):
+            raise VerificationError(
+                f"{label}：agent {agent_id!r} 无权修改 state key {state_key!r}"
+                f"（state_keys 授权={grants!r}）"
+            )
 
     expires_date = parse_expires_date(agent.get("expires"), f"agents.yaml[{key_id}]")
     observed_utc_date = observed_dt.astimezone(timezone.utc).date()
