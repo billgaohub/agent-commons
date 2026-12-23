@@ -54,7 +54,10 @@ python3 -m unittest discover -s tests
    (non-owners cannot change the registry, CI, or scripts), valid Ed25519
    signature over RFC 8785 canonical JSON (no floats; only
    `signature.value` excluded), key unexpired and in scope, PR author
-   bound to signing identity, non-empty evidence with matching SHA-256,
+   bound to signing identity, non-empty evidence with matching SHA-256
+   (file evidence pins submission-time content: historical transitions are
+   checked against the blob at the commit that introduced them, new
+   transitions against the current file),
    continuous supersedes/version chain, append-only `transitions/`,
    `state/STATE.md` equal to the deterministic projection, inbox
    isolation, and sourced evidence-type messages.

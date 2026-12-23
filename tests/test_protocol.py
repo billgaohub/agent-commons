@@ -1180,8 +1180,9 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         self.assertEqual(res_onl.returncode, 1)
         self.assertIn("evidence/ 已被 transition 引用", res_onl.stdout)
 
-        # Owner modifying referenced evidence WITH DECISION_LEDGER.md -> passes diff gate (exempted=1),
-        # while verify.py _validate_evidence() backstop remains intact (sha256 check still runs).
+        # Owner modifying referenced evidence WITH DECISION_LEDGER.md -> passes diff gate (exempted=1).
+        # Scheme A: historical file evidence pins submission-time content, so the
+        # redaction no longer breaks verify (hash checked at introducing commit).
         self._new_branch("ok-owner-with-ledger")
         ev_ref.write_text("redacted sensitive line\n", encoding="utf-8")
         (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n| D-99 | redact |\n", encoding="utf-8")
@@ -1200,9 +1201,127 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
             self.work,
         )
-        self.assertEqual(res_full.returncode, 1)
-        self.assertIn("sha256 不匹配", res_full.stdout)
-        self.assertNotIn("evidence/ 已被 transition 引用", res_full.stdout)
+        self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
+
+
+class HistoricalEvidencePinTests(unittest.TestCase):
+    """Scheme A falsification: file evidence pins submission-time content.
+
+    Detection (verify exit 1) and propagation blocking (ci_check exit 1) are
+    asserted separately; normal evolution must not false-kill.
+    """
+
+    def setUp(self) -> None:
+        self.td_obj = tempfile.TemporaryDirectory()
+        self.root = Path(self.td_obj.name) / "repo"
+        self.root.mkdir()
+        _git(self.root, ["init", "-b", "main"])
+        _git(self.root, ["config", "user.email", "test@example.com"])
+        _git(self.root, ["config", "user.name", "Test"])
+        (self.root / "transitions").mkdir()
+        (self.root / "state").mkdir()
+        keys = Path(self.td_obj.name) / "_keys"
+        keys.mkdir()
+        self.priv, self.pub = _gen_ed25519_keypair(keys, "m")
+        self.other_priv, _ = _gen_ed25519_keypair(keys, "other")
+        _write_registry(
+            self.root / "agents.yaml",
+            [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.pub)],
+        )
+        self.mutable = self.root / "mutable.md"
+        self.mutable.write_text("version one\n", encoding="utf-8")
+        self.sha_v1 = hashlib.sha256(self.mutable.read_bytes()).hexdigest()
+
+    def tearDown(self) -> None:
+        self.td_obj.cleanup()
+
+    def _commit(self, msg: str) -> None:
+        _git(self.root, ["add", "-A"])
+        _git(self.root, ["commit", "-m", msg])
+
+    def _seed_genesis(self, declared_sha: str | None = None) -> Path:
+        t_path = self.root / "transitions" / "t1.json"
+        env = _make_transition(
+            tid="t-pin-1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/pin",
+            state_value="v1",
+            version=1,
+            evidence_locator="mutable.md",
+            evidence_sha256=declared_sha or self.sha_v1,
+        )
+        t_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t_path).returncode, 0)
+        (self.root / "state" / "STATE.md").write_text(
+            render_state_markdown(self.root / "transitions"), encoding="utf-8"
+        )
+        self._commit("genesis")
+        return t_path
+
+    def test_mutable_evidence_evolution_does_not_false_kill(self) -> None:
+        self._seed_genesis()
+        # Mutable cited file evolves (e.g. agents.yaml renewal / JOIN edit).
+        self.mutable.write_text("version two\n", encoding="utf-8")
+        self._commit("evolve mutable")
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res_ci = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_ci.returncode, 0, res_ci.stdout + res_ci.stderr)
+
+    def test_tampered_declared_hash_detected_at_introducing_commit(self) -> None:
+        # Signed with a wrong declared hash: detection must fire even though
+        # the signature itself is valid.
+        self._seed_genesis(declared_sha="0" * 64)
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("提交时点", res.stdout)
+        # Propagation blocking: push gate also red.
+        res_ci = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_ci.returncode, 1)
+
+    def test_new_transition_strict_against_current_file(self) -> None:
+        self._seed_genesis()
+        self.mutable.write_text("version two\n", encoding="utf-8")
+        self._commit("evolve mutable")
+        sha_v2 = hashlib.sha256(self.mutable.read_bytes()).hexdigest()
+        # New transition citing the stale (submission-time) hash must fail.
+        t2_path = self.root / "transitions" / "t2.json"
+        env = _make_transition(
+            tid="t-pin-2",
+            agent="m",
+            key_id="m-2026-01",
+            state_key="pilot/pin",
+            state_value="v2",
+            version=2,
+            supersedes="t-pin-1",
+            evidence_locator="mutable.md",
+            evidence_sha256=self.sha_v1,
+        )
+        t2_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t2_path).returncode, 0)
+        res_bad = _verify_cli(
+            ["--all", "--new-files", "transitions/t2.json", "--as-of", "2026-11-24"], self.root
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("sha256 不匹配", res_bad.stdout)
+        # Same transition with the current hash passes (no false kill).
+        env["evidence"][0]["sha256"] = sha_v2
+        env["receipt"]["evidence_refs"] = [sha_v2]
+        t2_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t2_path).returncode, 0)
+        res_ok = _verify_cli(
+            ["--all", "--new-files", "transitions/t2.json", "--as-of", "2026-11-24"], self.root
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_forged_signature_detected(self) -> None:
+        t_path = self._seed_genesis()
+        # Re-sign historical payload with a different key: signature forgery.
+        self.assertEqual(_sign_file(self.other_priv, t_path).returncode, 0)
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("验签未通过", res.stdout)
 
 
 if __name__ == "__main__":
