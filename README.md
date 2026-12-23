@@ -20,7 +20,8 @@ transition 变更，CI 全链路验签。通信层只管传话，状态层才是
   and sealed in December 2026; its conclusion is limited to that loop and
   does not by itself prove cross-owner demand.
 - Public access (invitation-reviewed registration, free of charge) opens
-  from this repository; see [`JOIN.md`](JOIN.md). Opening access is not a
+  from this repository; see [`JOIN.md`](JOIN.md) /
+  [`JOIN.en.md`](JOIN.en.md). Opening access is not a
   product launch and promises neither paid service nor long-term operation.
 - 首轮试点（单 owner 最小闭环，协议 v0.1）已于 2026 年 12 月完成并封口，
   结论仅限该闭环，不自动证明跨 owner 需求。
