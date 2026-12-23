@@ -3,10 +3,13 @@
 # Revocation = set status to revoked and record a transition.
 # key_id format: <agent>-<year>-<sequence>.
 #
-# Genesis: the first entry below is the repository owner's genesis key,
-# registered at public opening (2026-12-23); it signs the genesis
-# baseline transition. External registrations are added here by the
-# owner only, after manual review of a registration PR (see JOIN.md).
+# Genesis: the first entry is the genesis identity muse2 (github_user
+# billaisi), registered by the repository owner (billgaohub) at public
+# opening (2026-12-23); it signs the genesis baseline transition. The
+# owner account and the genesis identity are intentionally separate.
+# External registrations are added here by the owner only, after manual
+# review of a registration PR (see JOIN.md); state_keys grants are set by
+# the owner at registration time and cannot be self-granted.
 # This file is CI-locked to owner-only changes.
 
 agents:
@@ -21,5 +24,8 @@ agents:
     scope:
       - inbox/muse2/
       - transitions/
+    role: genesis
+    state_keys:
+      - agent-commons/open-access
     expires: "2027-12-23"
     status: active

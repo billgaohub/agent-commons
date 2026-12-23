@@ -18,7 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ci_check  # noqa: E402
-from canonical import canonical_bytes  # noqa: E402
+from canonical import canonical_bytes, transition_digest  # noqa: E402
 from render_state import render_state_markdown  # noqa: E402
 
 
@@ -56,6 +56,7 @@ def _make_agent_entry(
     expires: str = "2027-01-01",
     status: str = "active",
     state_keys: list[str] | None = None,
+    role: str | None = None,
 ) -> dict:
     entry = {
         "agent_id": agent_id,
@@ -67,8 +68,11 @@ def _make_agent_entry(
         "expires": expires,
         "status": status,
     }
-    if state_keys is not None:
-        entry["state_keys"] = state_keys
+    # Default grant covers the pilot/* keys used across the suite; pass []
+    # explicitly to exercise the mandatory/default-deny path.
+    entry["state_keys"] = state_keys if state_keys is not None else ["pilot/*"]
+    if role is not None:
+        entry["role"] = role
     return entry
 
 
@@ -85,6 +89,7 @@ def _make_transition(
     evidence_locator: str = "evidence/e1.txt",
     evidence_sha256: str = "",
     observed_at: str = "2026-11-24T12:00:00+08:00",
+    verified_by: str | None = None,
 ) -> dict:
     return {
         "protocol": "agent-os/world-state-transition",
@@ -111,7 +116,7 @@ def _make_transition(
         "verification": {
             "verdict": verdict,
             "gate_version": "world-change-gate/2026-09-20",
-            "verified_by": agent,
+            "verified_by": verified_by or agent,
             "before": "prev",
             "after": "next",
             "attribution": "direct test transition",
@@ -127,7 +132,7 @@ def _make_transition(
             "id": f"receipt-{tid}",
             "transition_id": tid,
             "summary": f"{state_key} -> v{version}",
-            "verified_by": agent,
+            "verified_by": verified_by or agent,
             "evidence_refs": [evidence_sha256] if evidence_sha256 else [],
         },
         "permissions": "reserved:v0.2",
@@ -138,6 +143,19 @@ def _make_transition(
 def _sign_file(priv_key: Path, json_path: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["python3", str(SCRIPTS_DIR / "sign.py"), "--key", str(priv_key), "--in", str(json_path)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _attest_file(priv_key: Path, json_path: Path, agent_id: str, key_id: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "python3", str(SCRIPTS_DIR / "sign.py"), "--attest",
+            "--agent-id", agent_id, "--key-id", key_id,
+            "--key", str(priv_key), "--in", str(json_path),
+            "--attested-at", "2026-11-24T13:00:00+08:00",
+        ],
         capture_output=True,
         text=True,
     )
@@ -249,9 +267,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t1_path, "other", "other-2026-01").returncode, 0)
 
         t2_path = self.root / "transitions" / "t2.json"
         t2 = _make_transition(
@@ -265,9 +285,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             verdict="VERIFIED_NO_CHANGE",
             evidence_locator="evidence/e2.txt",
             evidence_sha256=self.ev2_sha,
+            verified_by="m",
         )
         t2_path.write_text(json.dumps(t2), encoding="utf-8")
         self.assertEqual(_sign_file(self.o_priv, t2_path).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, t2_path, "m", "m-2026-01").returncode, 0)
         return t1_path, t2_path
 
     def test_positive_chain_projection_and_inconclusive(self) -> None:
@@ -301,37 +323,54 @@ class VerifyAndProjectionTests(unittest.TestCase):
         self.assertEqual(_render_cli(["--check"], self.root).returncode, 0)
         self.assertEqual(t2.name, "t2.json")
 
-    def test_positive_github_blob_evidence_and_negative_invalid_blob(self) -> None:
+    def test_external_github_blob_cannot_support_verified_but_inconclusive_ok(self) -> None:
+        # External github-blob is format-checked only (not recomputed):
+        # it cannot alone support a new VERIFIED transition.
         t_path = self.root / "transitions" / "t_blob.json"
         blob_sha = "a" * 40
         blob_url = f"https://github.com/example-owner/agent-commons/blob/{'b' * 40}/README.md"
-        t_blob = _make_transition(
-            tid="t-blob-1",
-            agent="m",
-            key_id="m-2026-01",
-            state_key="pilot/blob-test",
-            state_value="ok",
-            version=1,
-        )
-        t_blob["evidence"] = [
-            {
-                "type": "github-blob",
-                "commit": "b" * 40,
-                "locator": blob_url,
-                "sha256": blob_sha,
-                "observed_at": "2026-11-24T12:00:00+08:00",
-            }
-        ]
-        t_blob["receipt"]["evidence_refs"] = [blob_url]
-        t_path.write_text(json.dumps(t_blob), encoding="utf-8")
-        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
-        res_ok = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
-        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
 
-        # Invalid github-blob URL should fail
-        t_blob["evidence"][0]["locator"] = "https://example.com/not-github"
-        t_blob["receipt"]["evidence_refs"] = ["https://example.com/not-github"]
-        t_path.write_text(json.dumps(t_blob), encoding="utf-8")
+        def build(verdict: str) -> dict:
+            t = _make_transition(
+                tid="t-blob-1",
+                agent="m",
+                key_id="m-2026-01",
+                state_key="pilot/blob-test",
+                state_value="ok",
+                version=1,
+                verdict=verdict,
+                verified_by="other",
+            )
+            t["evidence"] = [
+                {
+                    "type": "github-blob",
+                    "commit": "b" * 40,
+                    "locator": blob_url,
+                    "sha256": blob_sha,
+                    "observed_at": "2026-11-24T12:00:00+08:00",
+                }
+            ]
+            t["receipt"]["evidence_refs"] = [blob_url]
+            return t
+
+        t_path.write_text(json.dumps(build("VERIFIED_CHANGE")), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t_path, "other", "other-2026-01").returncode, 0)
+        res_verified = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res_verified.returncode, 1)
+        self.assertIn("不能支撑 VERIFIED", res_verified.stdout)
+
+        # Same unverified external reference is allowed for INCONCLUSIVE.
+        t_path.write_text(json.dumps(build("INCONCLUSIVE")), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+        res_inc = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res_inc.returncode, 0, res_inc.stdout)
+
+        # Invalid github-blob URL still fails format validation.
+        t_bad = build("INCONCLUSIVE")
+        t_bad["evidence"][0]["locator"] = "https://example.com/not-github"
+        t_bad["receipt"]["evidence_refs"] = ["https://example.com/not-github"]
+        t_path.write_text(json.dumps(t_bad), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
         res_bad = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
         self.assertEqual(res_bad.returncode, 1)
@@ -351,6 +390,7 @@ class VerifyAndProjectionTests(unittest.TestCase):
                 state_key="pilot/blob-bind",
                 state_value="ok",
                 version=1,
+                verdict="INCONCLUSIVE",
             )
             env["evidence"] = [
                 {
@@ -407,10 +447,15 @@ class VerifyAndProjectionTests(unittest.TestCase):
             _git(work_dir, ["remote", "set-url", "origin", "https://github.com/example-owner/agent-commons.git"])
             _write_registry(
                 work_dir / "agents.yaml",
-                [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub)],
+                [
+                    _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                    _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+                ],
             )
 
-            def run_in(repo: Path, locator: str, sha_val: str) -> subprocess.CompletedProcess[str]:
+            def run_in(
+                repo: Path, locator: str, sha_val: str, verdict: str = "VERIFIED_CHANGE"
+            ) -> subprocess.CompletedProcess[str]:
                 tp = repo / "transitions" / "t_git_blob.json"
                 tp.parent.mkdir(parents=True, exist_ok=True)
                 env = _make_transition(
@@ -420,6 +465,8 @@ class VerifyAndProjectionTests(unittest.TestCase):
                     state_key="pilot/git-blob",
                     state_value="ok",
                     version=1,
+                    verdict=verdict,
+                    verified_by="other",
                 )
                 env["evidence"] = [
                     {
@@ -433,6 +480,10 @@ class VerifyAndProjectionTests(unittest.TestCase):
                 env["receipt"]["evidence_refs"] = [locator]
                 tp.write_text(json.dumps(env), encoding="utf-8")
                 self.assertEqual(_sign_file(self.m_priv, tp).returncode, 0)
+                if verdict.startswith("VERIFIED"):
+                    self.assertEqual(
+                        _attest_file(self.o_priv, tp, "other", "other-2026-01").returncode, 0
+                    )
                 return _verify_cli(["--as-of", "2026-11-24", str(tp)], repo)
 
             locator_ok = f"https://github.com/example-owner/agent-commons/blob/{c1_sha}/sample.txt"
@@ -451,13 +502,14 @@ class VerifyAndProjectionTests(unittest.TestCase):
             self.assertEqual(res_missing.returncode, 1)
             self.assertIn("本地 git 中不存在", res_missing.stdout)
 
-            # External repo URL stays purely syntactic offline
+            # External repo URL is syntactic only: cannot support VERIFIED.
             res_ext = run_in(
                 work_dir,
                 f"https://github.com/otherorg/otherrepo/blob/{c1_sha}/sample.txt",
                 "f" * 40,
             )
-            self.assertEqual(res_ext.returncode, 0, res_ext.stdout)
+            self.assertEqual(res_ext.returncode, 1)
+            self.assertIn("不能支撑 VERIFIED", res_ext.stdout)
 
             # Shallow clone (--depth 1) gracefully skips local git check with a warning
             shallow_dir = Path(td) / "shallow"
@@ -465,9 +517,12 @@ class VerifyAndProjectionTests(unittest.TestCase):
             _git(shallow_dir, ["remote", "set-url", "origin", "https://github.com/example-owner/agent-commons.git"])
             _write_registry(
                 shallow_dir / "agents.yaml",
-                [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub)],
+                [
+                    _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                    _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+                ],
             )
-            res_shallow = run_in(shallow_dir, locator_ok, c1_blob_sha)
+            res_shallow = run_in(shallow_dir, locator_ok, c1_blob_sha, verdict="INCONCLUSIVE")
             self.assertEqual(res_shallow.returncode, 0, res_shallow.stdout + res_shallow.stderr)
             self.assertIn("shallow git repository", res_shallow.stderr)
 
@@ -526,9 +581,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t1_path, "other", "other-2026-01").returncode, 0)
         res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
         self.assertEqual(res.returncode, 1)
         self.assertIn("有效期", res.stdout)
@@ -556,9 +613,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t1_path, "other", "other-2026-01").returncode, 0)
         res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
         self.assertEqual(res.returncode, 1)
         self.assertIn("pending", res.stdout)
@@ -586,9 +645,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t1_path, "other", "other-2026-01").returncode, 0)
         res = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
         self.assertEqual(res.returncode, 1)
         self.assertIn("transitions/", res.stdout)
@@ -609,6 +670,22 @@ class VerifyAndProjectionTests(unittest.TestCase):
         res2 = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
         self.assertEqual(res2.returncode, 1)
         self.assertIn("无权修改 state key", res2.stdout)
+
+        # Missing/empty state_keys is default-deny, bare * is invalid.
+        for bad_grants in ([], ["*"], ["pilot/**"]):
+            entry = _make_agent_entry(
+                agent_id="m",
+                github_user="example-owner",
+                key_id="m-2026-01",
+                pub_pem=self.m_pub,
+                state_keys=bad_grants,
+            )
+            if not bad_grants:
+                entry.pop("state_keys")
+            _write_registry(self.root / "agents.yaml", [entry])
+            res_bad = _verify_cli(["--as-of", "2026-11-24", str(t1_path)], self.root)
+            self.assertEqual(res_bad.returncode, 1, bad_grants)
+            self.assertIn("state_keys", res_bad.stdout)
 
     def test_negative_evidence_failures(self) -> None:
         t1_path = self.root / "transitions" / "t1.json"
@@ -681,9 +758,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             supersedes="non-existent-id",
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t_bad_path.write_text(json.dumps(t_bad), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t_bad_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t_bad_path, "other", "other-2026-01").returncode, 0)
         res = _verify_cli(["--as-of", "2026-11-24", str(t_bad_path)], self.root)
         self.assertEqual(res.returncode, 1)
         self.assertIn("不存在", res.stdout)
@@ -701,9 +780,11 @@ class VerifyAndProjectionTests(unittest.TestCase):
             supersedes="t-001",
             evidence_locator="evidence/e1.txt",
             evidence_sha256=self.ev1_sha,
+            verified_by="other",
         )
         t_fork_path.write_text(json.dumps(t_fork), encoding="utf-8")
         self.assertEqual(_sign_file(self.m_priv, t_fork_path).returncode, 0)
+        self.assertEqual(_attest_file(self.o_priv, t_fork_path, "other", "other-2026-01").returncode, 0)
         res2 = _verify_cli(["--as-of", "2026-11-24", str(t_fork_path)], self.root)
         self.assertEqual(res2.returncode, 1)
         self.assertIn("分叉", res2.stdout)
@@ -717,6 +798,125 @@ class VerifyAndProjectionTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("PR 作者", res.stdout)
+
+
+    def _signed_verified(self, *, verified_by: str = "other", state_key: str = "pilot/topic-1") -> Path:
+        t_path = self.root / "transitions" / "t_att.json"
+        t = _make_transition(
+            tid="t-att-1",
+            agent="m",
+            key_id="m-2026-01",
+            state_key=state_key,
+            state_value="v1",
+            version=1,
+            evidence_locator="evidence/e1.txt",
+            evidence_sha256=self.ev1_sha,
+            verified_by=verified_by,
+        )
+        t_path.write_text(json.dumps(t), encoding="utf-8")
+        self.assertEqual(_sign_file(self.m_priv, t_path).returncode, 0)
+        return t_path
+
+    def test_attestation_required_and_self_verification_blocked(self) -> None:
+        # No attestation at all: verified_by string alone is not verification.
+        t_path = self._signed_verified()
+        res = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("attestation", res.stdout)
+
+        # Self-attestation via sign.py is refused...
+        t_self = self._signed_verified(verified_by="m")
+        res_sign = _attest_file(self.m_priv, t_self, "m", "m-2026-01")
+        self.assertEqual(res_sign.returncode, 2)
+        self.assertIn("自验", res_sign.stderr)
+
+        # ...and a hand-forged self attestation is blocked by verify.
+        env = json.loads(t_self.read_text(encoding="utf-8"))
+        env["attestation"] = {
+            "attester_agent": "m",
+            "attester_key_id": "m-2026-01",
+            "transition_id": env["transition_id"],
+            "verdict": "VERIFIED_CHANGE",
+            "transition_digest": transition_digest(env),
+            "attested_at": "2026-11-24T13:00:00+08:00",
+            "signature": {"algorithm": "ed25519", "value": "AAAA"},
+        }
+        t_self.write_text(json.dumps(env), encoding="utf-8")
+        res_self = _verify_cli(["--as-of", "2026-11-24", str(t_self)], self.root)
+        self.assertEqual(res_self.returncode, 1)
+        self.assertIn("自验", res_self.stdout)
+
+    def test_attestation_unregistered_attester_and_forgery_blocked(self) -> None:
+        # verified_by naming an unregistered ghost, with a forged attestation.
+        t_path = self._signed_verified(verified_by="ghost")
+        env = json.loads(t_path.read_text(encoding="utf-8"))
+        env["attestation"] = {
+            "attester_agent": "ghost",
+            "attester_key_id": "ghost-2026-01",
+            "transition_id": env["transition_id"],
+            "verdict": "VERIFIED_CHANGE",
+            "transition_digest": transition_digest(env),
+            "attested_at": "2026-11-24T13:00:00+08:00",
+            "signature": {"algorithm": "ed25519", "value": "AAAA"},
+        }
+        t_path.write_text(json.dumps(env), encoding="utf-8")
+        res = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("不在注册表", res.stdout)
+
+        # Valid attestation, then tamper attested_at: counter-signature fails.
+        t_ok = self._signed_verified()
+        self.assertEqual(_attest_file(self.o_priv, t_ok, "other", "other-2026-01").returncode, 0)
+        self.assertEqual(_verify_cli(["--as-of", "2026-11-24", str(t_ok)], self.root).returncode, 0)
+        env = json.loads(t_ok.read_text(encoding="utf-8"))
+        env["attestation"]["attested_at"] = "2026-11-25T13:00:00+08:00"
+        t_ok.write_text(json.dumps(env), encoding="utf-8")
+        res_tamper = _verify_cli(["--as-of", "2026-11-24", str(t_ok)], self.root)
+        self.assertEqual(res_tamper.returncode, 1)
+        self.assertIn("counter-signature", res_tamper.stdout)
+
+        # Digest mismatch: attestation not bound to this transition content.
+        t_digest = self._signed_verified()
+        self.assertEqual(_attest_file(self.o_priv, t_digest, "other", "other-2026-01").returncode, 0)
+        env = json.loads(t_digest.read_text(encoding="utf-8"))
+        env["attestation"]["transition_digest"] = "0" * 64
+        t_digest.write_text(json.dumps(env), encoding="utf-8")
+        res_digest = _verify_cli(["--as-of", "2026-11-24", str(t_digest)], self.root)
+        self.assertEqual(res_digest.returncode, 1)
+        self.assertIn("transition_digest 不匹配", res_digest.stdout)
+
+    def test_reserved_namespace_genesis_only(self) -> None:
+        # Non-genesis with an agent-commons/* grant still cannot write it.
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m", github_user="example-owner", key_id="m-2026-01",
+                    pub_pem=self.m_pub, state_keys=["agent-commons/*"],
+                ),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        t_path = self._signed_verified(state_key="agent-commons/open-access")
+        self.assertEqual(_attest_file(self.o_priv, t_path, "other", "other-2026-01").returncode, 0)
+        res = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("保留命名空间", res.stdout)
+
+        # Genesis role with the exact grant passes (normal path not false-killed).
+        _write_registry(
+            self.root / "agents.yaml",
+            [
+                _make_agent_entry(
+                    agent_id="m", github_user="example-owner", key_id="m-2026-01",
+                    pub_pem=self.m_pub, role="genesis",
+                    state_keys=["agent-commons/open-access"],
+                ),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        res_ok = _verify_cli(["--as-of", "2026-11-24", str(t_path)], self.root)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
 
 
 class CIGateGitIntegrationTests(unittest.TestCase):
@@ -747,6 +947,10 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         (self.work / "transitions" / "_TEMPLATE.json").write_text("{}\n", encoding="utf-8")
         (self.work / "inbox" / "_TEMPLATE.md").write_text("---\nid: <uuid>\n---\n", encoding="utf-8")
         (self.work / "scripts" / "dummy.py").write_text("print('ok')\n", encoding="utf-8")
+        (self.work / "doc").mkdir(exist_ok=True)
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n", encoding="utf-8")
+        (self.work / "registrations").mkdir(exist_ok=True)
+        (self.work / "registrations" / "someone.md").write_text("someone\n", encoding="utf-8")
         (self.work / ".github" / "workflows" / "validate.yml").write_text("name: v\n", encoding="utf-8")
 
         _write_registry(
@@ -809,9 +1013,11 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=ev_sha,
+            verified_by="m",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.o_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, t1_path, "m", "m-2026-01").returncode, 0)
         (self.work / "state" / "STATE.md").write_text(
             render_state_markdown(self.work / "transitions"), encoding="utf-8"
         )
@@ -951,9 +1157,11 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             version=1,
             evidence_locator="evidence/e1.txt",
             evidence_sha256=ev_sha,
+            verified_by="m",
         )
         t1_path.write_text(json.dumps(t1), encoding="utf-8")
         self.assertEqual(_sign_file(self.o_priv, t1_path).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, t1_path, "m", "m-2026-01").returncode, 0)
         valid_md = render_state_markdown(self.work / "transitions")
         (self.work / "state" / "STATE.md").write_text(valid_md + "| rogue | x | 1 | VERIFIED_CHANGE | fake | other | now |\n", encoding="utf-8")
         self._commit_all("piggyback state")
@@ -978,7 +1186,7 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             self.work,
         )
         self.assertEqual(res1.returncode, 1)
-        self.assertIn("inbox 越权", res1.stdout)
+        self.assertIn("不在白名单内", res1.stdout)
 
         # Attack 2: partner submits type: 证据 with empty/placeholder evidence (PILOT Test 3)
         self._new_branch("atk-inbox-no-evidence")
@@ -994,6 +1202,61 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res2.returncode, 1)
         self.assertIn("禁止无来源断言", res2.stdout)
+
+
+    def test_non_owner_path_whitelist(self) -> None:
+        # External author modifying the decision ledger: blocked.
+        self._new_branch("atk-ledger")
+        (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n| forged |\n", encoding="utf-8")
+        self._commit_all("forge ledger")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("不在白名单内", res.stdout)
+
+        # Modifying someone else's registration: blocked.
+        self._new_branch("atk-reg-other")
+        (self.work / "registrations" / "someone.md").write_text("hijacked\n", encoding="utf-8")
+        self._commit_all("hijack registration")
+        res2 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("不在白名单内", res2.stdout)
+
+        # Unregistered author: only own registration file is allowed.
+        self._new_branch("ok-reg-stranger")
+        (self.work / "registrations" / "stranger.md").write_text("apply\n", encoding="utf-8")
+        self._commit_all("stranger registration")
+        res3 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "stranger", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+
+        self._new_branch("atk-stranger-inbox")
+        (self.work / "inbox" / "stranger").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "stranger" / "hi.md").write_text("hi\n", encoding="utf-8")
+        self._commit_all("stranger inbox")
+        res4 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "stranger", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res4.returncode, 1)
+        self.assertIn("不在白名单内", res4.stdout)
+
+        # Registered author adding own registration update: allowed.
+        self._new_branch("ok-reg-partner")
+        (self.work / "registrations" / "partner.md").write_text("partner\n", encoding="utf-8")
+        self._commit_all("partner registration")
+        res5 = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res5.returncode, 0, res5.stdout + res5.stderr)
 
     def test_registry_multi_key_same_user_allowed_and_cross_user_rejected(self) -> None:
         _, m2_pub = _gen_ed25519_keypair(self.keys_dir, "m2")
@@ -1029,7 +1292,6 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         ev_unref = self.work / "evidence" / "unref.txt"
         ev_unref.write_text("unreferenced draft note\n", encoding="utf-8")
 
-        (self.work / "doc").mkdir(exist_ok=True)
         (self.work / "doc" / "DECISION_LEDGER.md").write_text("# Ledger\n", encoding="utf-8")
 
         t1_path = self.work / "transitions" / "t1.json"
@@ -1066,7 +1328,7 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             self.work,
         )
         self.assertEqual(res_m.returncode, 1)
-        self.assertIn("evidence/ 已被 transition 引用", res_m.stdout)
+        self.assertIn("不在白名单内", res_m.stdout)
 
         # Delete referenced evidence
         self._new_branch("atk-ev-del")
@@ -1077,7 +1339,7 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             self.work,
         )
         self.assertEqual(res_d.returncode, 1)
-        self.assertIn("evidence/ 已被 transition 引用", res_d.stdout)
+        self.assertIn("不在白名单内", res_d.stdout)
 
         # Rename referenced evidence (R100)
         self._new_branch("atk-ev-ren")
@@ -1090,30 +1352,32 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             self.work,
         )
         self.assertEqual(res_r.returncode, 1)
-        self.assertIn("evidence/ 已被 transition 引用", res_r.stdout)
+        self.assertIn("不在白名单内", res_r.stdout)
 
     def test_unreferenced_and_new_evidence_allowed(self) -> None:
         _, ev_unref = self._seed_referenced_evidence_main()
 
-        # Modify unreferenced evidence -> allowed
-        self._new_branch("ok-unref-mod")
+        # Modify/delete unreferenced evidence by a non-owner is now blocked
+        # by the path whitelist (evidence is add-only for non-owners).
+        self._new_branch("atk-unref-mod")
         ev_unref.write_text("updated draft note\n", encoding="utf-8")
         self._commit_all("modify unreferenced")
         res_um = _ci_cli(
             ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
             self.work,
         )
-        self.assertEqual(res_um.returncode, 0, res_um.stdout + res_um.stderr)
+        self.assertEqual(res_um.returncode, 1)
+        self.assertIn("不在白名单内", res_um.stdout)
 
-        # Delete unreferenced evidence -> allowed
-        self._new_branch("ok-unref-del")
+        self._new_branch("atk-unref-del")
         ev_unref.unlink()
         self._commit_all("delete unreferenced")
         res_ud = _ci_cli(
             ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
             self.work,
         )
-        self.assertEqual(res_ud.returncode, 0, res_ud.stdout + res_ud.stderr)
+        self.assertEqual(res_ud.returncode, 1)
+        self.assertIn("不在白名单内", res_ud.stdout)
 
         # Add standalone new evidence (A) -> allowed
         self._new_branch("ok-new-standalone")
@@ -1141,9 +1405,11 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             supersedes="t-evseed-1",
             evidence_locator="evidence/e2.txt",
             evidence_sha256=ev2_sha,
+            verified_by="m",
         )
         t2_path.write_text(json.dumps(t2), encoding="utf-8")
         self.assertEqual(_sign_file(self.o_priv, t2_path).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, t2_path, "m", "m-2026-01").returncode, 0)
         (self.work / "state" / "STATE.md").write_text(
             render_state_markdown(self.work / "transitions"), encoding="utf-8"
         )
@@ -1167,7 +1433,7 @@ class CIGateGitIntegrationTests(unittest.TestCase):
             self.work,
         )
         self.assertEqual(res_no.returncode, 1)
-        self.assertIn("evidence/ 已被 transition 引用", res_no.stdout)
+        self.assertIn("不在白名单内", res_no.stdout)
 
         # Owner modifying referenced evidence WITHOUT DECISION_LEDGER.md -> rejected at diff gate
         self._new_branch("atk-owner-no-ledger")
@@ -1223,10 +1489,13 @@ class HistoricalEvidencePinTests(unittest.TestCase):
         keys = Path(self.td_obj.name) / "_keys"
         keys.mkdir()
         self.priv, self.pub = _gen_ed25519_keypair(keys, "m")
-        self.other_priv, _ = _gen_ed25519_keypair(keys, "other")
+        self.other_priv, self.other_pub = _gen_ed25519_keypair(keys, "other")
         _write_registry(
             self.root / "agents.yaml",
-            [_make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.pub)],
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.other_pub),
+            ],
         )
         self.mutable = self.root / "mutable.md"
         self.mutable.write_text("version one\n", encoding="utf-8")
@@ -1297,6 +1566,7 @@ class HistoricalEvidencePinTests(unittest.TestCase):
             supersedes="t-pin-1",
             evidence_locator="mutable.md",
             evidence_sha256=self.sha_v1,
+            verified_by="other",
         )
         t2_path.write_text(json.dumps(env), encoding="utf-8")
         self.assertEqual(_sign_file(self.priv, t2_path).returncode, 0)
@@ -1310,6 +1580,7 @@ class HistoricalEvidencePinTests(unittest.TestCase):
         env["receipt"]["evidence_refs"] = [sha_v2]
         t2_path.write_text(json.dumps(env), encoding="utf-8")
         self.assertEqual(_sign_file(self.priv, t2_path).returncode, 0)
+        self.assertEqual(_attest_file(self.other_priv, t2_path, "other", "other-2026-01").returncode, 0)
         res_ok = _verify_cli(
             ["--all", "--new-files", "transitions/t2.json", "--as-of", "2026-11-24"], self.root
         )

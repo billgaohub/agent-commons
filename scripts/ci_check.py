@@ -25,11 +25,13 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from render_state import check_state  # noqa: E402
 from verify import (  # noqa: E402
+    RESERVED_STATE_PREFIX,
     VerificationError,
     is_placeholder,
     load_registry,
     parse_expires_date,
     parse_iso8601_tz,
+    state_key_grant_valid,
     verify_repository,
 )
 
@@ -64,6 +66,7 @@ def validate_registry_schema(registry_path: Path) -> None:
 
     seen_keys: set[str] = set()
     seen_agents: dict[str, str] = {}
+    genesis_count = 0
     for idx, entry in enumerate(raw["agents"]):
         if not isinstance(entry, dict):
             raise GateError(f"agents[{idx}] 必须是 mapping")
@@ -108,6 +111,34 @@ def validate_registry_schema(registry_path: Path) -> None:
         scope = entry.get("scope")
         if not isinstance(scope, list) or not scope or any(not isinstance(s, str) or is_placeholder(s) for s in scope):
             raise GateError(f"agents[{idx}].scope 必须是非空有效路径列表")
+
+        role = entry.get("role")
+        if role is not None and role not in ("genesis", "member"):
+            raise GateError(f"agents[{idx}].role 非法：{role!r}（仅 genesis/member）")
+        if role == "genesis":
+            genesis_count += 1
+            if genesis_count > 1:
+                raise GateError("agents.yaml 只能有一个 role=genesis 身份")
+
+        state_keys = entry.get("state_keys")
+        if not isinstance(state_keys, list) or not state_keys:
+            raise GateError(
+                f"agents[{idx}].state_keys 必须是非空列表（必填、默认拒；实际={state_keys!r}）"
+            )
+        for grant in state_keys:
+            if not state_key_grant_valid(grant):
+                raise GateError(
+                    f"agents[{idx}].state_keys 条目非法 {grant!r}"
+                    "（须为精确 key 或 prefix/*，裸 * 无效）"
+                )
+            if role != "genesis" and (
+                grant == RESERVED_STATE_PREFIX
+                or grant.startswith(RESERVED_STATE_PREFIX + "/")
+            ):
+                raise GateError(
+                    f"agents[{idx}].state_keys 不得授予保留命名空间 "
+                    f"{RESERVED_STATE_PREFIX}/*（仅 role=genesis）：{grant!r}"
+                )
 
         try:
             parse_expires_date(entry.get("expires"), f"agents[{idx}]")
@@ -285,6 +316,63 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
             )
 
 
+def validate_non_owner_path_whitelist(
+    *,
+    repo_root: Path,
+    diff_range: str,
+    pr_author: str,
+    active_agent_ids: list[str],
+) -> int:
+    """Non-owner PRs may only touch an explicit whitelist; everything else blocks.
+
+    Unregistered authors: only registrations/<pr_author>.md (add/modify).
+    Registered active authors additionally: own inbox additions, new
+    transitions, new evidence, and the deterministic state/STATE.md.
+    Deletes/renames/copies and governance paths are never whitelisted.
+    Returns the number of whitelisted changed paths.
+    """
+    entries = _parse_name_status(
+        _run_git(repo_root, ["diff", "--name-status", diff_range])
+    )
+    own_registration = f"registrations/{pr_author}.md"
+    checked = 0
+    for status, paths in entries:
+        code = status[:1]
+        path = paths[-1]
+        allowed = False
+        if len(paths) == 1 and code in ("A", "M"):
+            if path.lower() == own_registration.lower():
+                allowed = True
+            elif active_agent_ids and code == "A":
+                if any(
+                    re.fullmatch(rf"inbox/{re.escape(aid)}/[^/]+\.md", path)
+                    for aid in active_agent_ids
+                ):
+                    allowed = True
+                elif (
+                    re.fullmatch(r"transitions/[^/]+\.json", path)
+                    and path != "transitions/_TEMPLATE.json"
+                ):
+                    allowed = True
+                elif path.startswith("evidence/") and path != "evidence/.gitkeep":
+                    allowed = True
+            if active_agent_ids and path == "state/STATE.md":
+                allowed = True
+        if not allowed:
+            raise GateError(
+                f"非 owner PR 路径不在白名单内（作者 {pr_author!r}，"
+                f"已登记身份={active_agent_ids or '无'}）：{status} {paths}；"
+                "仅允许 registrations/<自己>.md"
+                + (
+                    "、自己 inbox 新增、transitions 新增、evidence 新增、state/STATE.md"
+                    if active_agent_ids
+                    else "（未登记者）"
+                )
+            )
+        checked += 1
+    return checked
+
+
 def run_pull_request_checks(
     *,
     repo_root: Path,
@@ -332,6 +420,28 @@ def run_pull_request_checks(
             base_agents = load_registry(base_reg_path)
         except VerificationError as exc:
             raise GateError(str(exc)) from exc
+
+        # 2.5 非 owner 路径白名单（owner 不受限；受保护路径锁已在上一步先行报错）
+        whitelist_checked = 0
+        if pr_author != repo_owner:
+            active_agent_ids: list[str] = []
+            for entry in base_agents.values():
+                if entry.get("github_user") != pr_author or entry.get("status") != "active":
+                    continue
+                try:
+                    exp = parse_expires_date(
+                        entry.get("expires"), f"base agents.yaml[{entry.get('key_id')}]"
+                    )
+                except VerificationError as exc:
+                    raise GateError(str(exc)) from exc
+                if as_of_date <= exp and entry.get("agent_id") not in active_agent_ids:
+                    active_agent_ids.append(entry["agent_id"])
+            whitelist_checked = validate_non_owner_path_whitelist(
+                repo_root=repo_root,
+                diff_range=diff_range,
+                pr_author=pr_author,
+                active_agent_ids=active_agent_ids,
+            )
 
         # 3. transitions/ 必须严格 append-only
         trans_entries = _parse_name_status(
@@ -436,7 +546,7 @@ def run_pull_request_checks(
                 inbox_checked += 1
 
     msgs = [
-        f"trust-root: base={base_target}, pr_author={pr_author}, protected_touched={len(protected_hits)}",
+        f"trust-root: base={base_target}, pr_author={pr_author}, protected_touched={len(protected_hits)}, whitelist_checked={whitelist_checked}",
         f"transitions: {len(trans_summaries)} verified ({len(added_transitions)} new)",
         f"evidence: referenced-file append-only checked (owner_exemptions={ev_exempted})",
         state_msg,

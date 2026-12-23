@@ -1,7 +1,10 @@
 name: validate agent-commons PR
 
+# pull_request_target: the workflow definition and the gate scripts always
+# come from the base branch (main). The PR head is fetched as data only
+# (git worktree) and its scripts/tests/workflow code is NEVER executed.
 on:
-  pull_request:
+  pull_request_target:
     branches:
       - main
   push:
@@ -15,9 +18,13 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
+      # Base branch code only (main for PRs, the pushed commit for push).
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.base_ref || github.ref }}
+          path: base
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,23 +34,38 @@ jobs:
       - name: Install deps
         run: pip install pyyaml
 
-      - name: Run protocol and governance checks
+      - name: Run protocol and governance checks (base scripts only)
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          BASE="${BASE_REF:-main}"
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            git rev-parse --verify "origin/$BASE" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE"
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            BASE="${BASE_REF:-main}"
+            case "$PR_NUMBER" in
+              ''|*[!0-9]*) echo "invalid PR number: $PR_NUMBER" >&2; exit 1 ;;
+            esac
+            # Fetch PR head as data; never execute anything from it.
+            git -C base fetch --no-tags origin "$BASE"
+            git -C base fetch --no-tags origin \
+              "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+            git -C base worktree add --detach ../pr refs/remotes/pr/head
+            python3 base/scripts/ci_check.py \
+              --event pull_request \
+              --repo-root pr \
+              --base-ref "$BASE" \
+              --pr-author "$PR_AUTHOR" \
+              --repo-owner "$REPO_OWNER"
+          else
+            python3 base/scripts/ci_check.py \
+              --event push \
+              --repo-root base \
+              --repo-owner "$REPO_OWNER"
           fi
-          python3 scripts/ci_check.py \
-            --event "$EVENT_NAME" \
-            --base-ref "$BASE" \
-            --pr-author "$PR_AUTHOR" \
-            --repo-owner "$REPO_OWNER"
 
-      - name: Run protocol test suite
-        run: python3 -m unittest discover -s tests -v
+      # Tests also come from base; PR-supplied tests are never executed.
+      - name: Run protocol test suite (base tests only)
+        run: python3 -m unittest discover -s base/tests -v
