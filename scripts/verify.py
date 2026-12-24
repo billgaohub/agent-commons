@@ -625,7 +625,11 @@ def _validate_registry_and_crypto(
 
     if is_new and pr_author is not None:
         gh_user = agent.get("github_user")
-        if gh_user != pr_author:
+        if (
+            not isinstance(gh_user, str)
+            or not gh_user.strip()
+            or gh_user.strip().lower() != pr_author.strip().lower()
+        ):
             raise VerificationError(
                 f"{label}：PR 作者 {pr_author!r} 与签名身份 {agent_id!r} 绑定的 github_user {gh_user!r} 不一致"
             )

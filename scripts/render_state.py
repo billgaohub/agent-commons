@@ -117,7 +117,7 @@ def render_state_markdown(transitions_dir: Path) -> str:
             "",
             "- OBSERVED：刚收到（合入 `inbox/`），还没验——不进这张表。",
             "- CANDIDATE：有证据、有签名、CI 验签通过——在 PR 中待复核。",
-            "- VERIFIED：对方 Agent 复算一遍或人看一眼关键证据，由约定批准人合入 `main` 后生效。",
+            "- VERIFIED：另一已登记 Agent 独立复算并 counter-sign（`attestation`），由约定批准人合入 `main` 后生效。",
             "",
         ]
     )

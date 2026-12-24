@@ -45,6 +45,15 @@ class GateError(Exception):
     """Raised when CI governance validation fails."""
 
 
+def _same_github_user(a: Any, b: Any) -> bool:
+    return (
+        isinstance(a, str)
+        and isinstance(b, str)
+        and bool(a.strip())
+        and a.strip().lower() == b.strip().lower()
+    )
+
+
 def _run_git(repo_root: Path, args: list[str]) -> str:
     res = subprocess.run(
         ["git", "-C", str(repo_root), *args],
@@ -124,7 +133,7 @@ def validate_registry_schema(registry_path: Path) -> None:
         if status == "active":
             gh_user = entry["github_user"]
             prev_user = seen_agents.get(agent_id)
-            if prev_user is not None and prev_user != gh_user:
+            if prev_user is not None and not _same_github_user(prev_user, gh_user):
                 raise GateError(
                     f"agents.yaml 中同 agent_id {agent_id!r} 绑定了不同的 github_user（{prev_user!r} vs {gh_user!r}）"
                 )
@@ -268,7 +277,7 @@ def validate_evidence_append_only(
         return 0
 
     referenced = _collect_referenced_file_evidence(repo_root, base_target, added_transitions)
-    owner_ledger_exception = pr_author == repo_owner and "doc/DECISION_LEDGER.md" in changed_files
+    owner_ledger_exception = _same_github_user(pr_author, repo_owner) and "doc/DECISION_LEDGER.md" in changed_files
 
     protected_hits: list[tuple[str, list[str], list[str]]] = []
     for status, paths in ev_entries:
@@ -409,6 +418,8 @@ def run_pull_request_checks(
     if not pr_author:
         raise GateError("pull_request 检查必须提供 --pr-author")
 
+    is_owner = _same_github_user(pr_author, repo_owner)
+
     base_target = base_ref if base_ref.startswith("origin/") else f"origin/{base_ref}"
     _run_git(repo_root, ["rev-parse", "--verify", base_target])
 
@@ -425,7 +436,7 @@ def run_pull_request_checks(
         for f in changed_files
         if f == "agents.yaml" or f.startswith(".github/") or f.startswith("scripts/")
     ]
-    if protected_hits and pr_author != repo_owner:
+    if protected_hits and not is_owner:
         raise GateError(
             f"PR 作者 {pr_author!r} 无权修改受保护治理文件（仅 {repo_owner!r} 可改）：{protected_hits}"
         )
@@ -448,10 +459,10 @@ def run_pull_request_checks(
 
         # 2.5 非 owner 路径白名单（owner 不受限；受保护路径锁已在上一步先行报错）
         whitelist_checked = 0
-        if pr_author != repo_owner:
+        if not is_owner:
             active_agent_ids: list[str] = []
             for entry in base_agents.values():
-                if entry.get("github_user") != pr_author or entry.get("status") != "active":
+                if not _same_github_user(entry.get("github_user"), pr_author) or entry.get("status") != "active":
                     continue
                 try:
                     exp = parse_expires_date(
@@ -476,7 +487,7 @@ def run_pull_request_checks(
         for status, paths in trans_entries:
             primary = paths[-1]
             if primary == "transitions/_TEMPLATE.json":
-                if pr_author != repo_owner:
+                if not is_owner:
                     raise GateError(f"非 owner ({pr_author!r}) 禁止修改 {primary}")
                 continue
             if status != "A":
@@ -530,7 +541,7 @@ def run_pull_request_checks(
         if inbox_entries:
             active_for_author: list[dict[str, Any]] = []
             for entry in base_agents.values():
-                if entry.get("github_user") == pr_author and entry.get("status") == "active":
+                if _same_github_user(entry.get("github_user"), pr_author) and entry.get("status") == "active":
                     try:
                         exp = parse_expires_date(entry.get("expires"), f"base agents.yaml[{entry.get('key_id')}]")
                     except VerificationError as exc:
@@ -541,7 +552,7 @@ def run_pull_request_checks(
             for status, paths in inbox_entries:
                 rel_path = paths[-1]
                 if rel_path == "inbox/_TEMPLATE.md":
-                    if pr_author != repo_owner:
+                    if not is_owner:
                         raise GateError(f"非 owner ({pr_author!r}) 禁止修改 {rel_path}")
                     continue
                 if status != "A":
