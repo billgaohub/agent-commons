@@ -814,6 +814,21 @@ class VerifyAndProjectionTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("PR 作者", res.stdout)
 
+    def test_pr_author_case_insensitive_match(self) -> None:
+        t1_path, _ = self._create_signed_v1_v2()
+        res_ok = _verify_cli(
+            ["--pr-author", "Example-Owner", "--as-of", "2026-11-24", str(t1_path)],
+            self.root,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        res_bad = _verify_cli(
+            ["--pr-author", "Partner", "--as-of", "2026-11-24", str(t1_path)],
+            self.root,
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("PR 作者", res_bad.stdout)
+
 
     def _signed_verified(self, *, verified_by: str = "other", state_key: str = "pilot/topic-1") -> Path:
         t_path = self.root / "transitions" / "t_att.json"
@@ -1377,6 +1392,77 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         res_bad = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
         self.assertEqual(res_bad.returncode, 1)
         self.assertIn("绑定了不同的 github_user", res_bad.stdout)
+
+    def test_github_handle_case_insensitive_pr_and_registry(self) -> None:
+        # Inbox PR: partner registered lowercase, PR authored as "Partner"
+        self._new_branch("pr-case-inbox")
+        (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "other" / "2026-11-24-case.md").write_text(
+            "---\nid: msg-case\nfrom: other\nto: m\ntime: 2026-11-24T12:00:00+08:00\ntype: 提问\n---\nCase?\n",
+            encoding="utf-8",
+        )
+        self._commit_all("case inbox")
+        res_in_ok = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "Partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_in_ok.returncode, 0, res_in_ok.stdout + res_in_ok.stderr)
+
+        res_in_bad = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "OtherUser", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_in_bad.returncode, 1)
+
+        # Transition PR: partner registered lowercase, PR authored as "Partner"
+        self._new_branch("pr-case-transition")
+        ev = self.work / "evidence" / "e_case.txt"
+        ev.write_text("case proof\n", encoding="utf-8")
+        ev_sha = hashlib.sha256(ev.read_bytes()).hexdigest()
+        t_path = self.work / "transitions" / "t_case.json"
+        t = _make_transition(
+            tid="t-case-1",
+            agent="other",
+            key_id="other-2026-01",
+            state_key="pilot/topic-case",
+            state_value="done",
+            version=1,
+            evidence_locator="evidence/e_case.txt",
+            evidence_sha256=ev_sha,
+            verified_by="m",
+        )
+        t_path.write_text(json.dumps(t), encoding="utf-8")
+        self.assertEqual(_sign_file(self.o_priv, t_path).returncode, 0)
+        self.assertEqual(_attest_file(self.m_priv, t_path, "m", "m-2026-01").returncode, 0)
+        (self.work / "state" / "STATE.md").write_text(
+            render_state_markdown(self.work / "transitions"), encoding="utf-8"
+        )
+        self._commit_all("case transition")
+        res_tr_ok = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "Partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_tr_ok.returncode, 0, res_tr_ok.stdout + res_tr_ok.stderr)
+
+        res_tr_bad = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "Intruder", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res_tr_bad.returncode, 1)
+
+        # Registry check: two active keys for m with mixed-case github_user must pass
+        _git(self.work, ["checkout", "main"])
+        _, m2_pub = _gen_ed25519_keypair(self.keys_dir, "m2_case")
+        _write_registry(
+            self.work / "agents.yaml",
+            [
+                _make_agent_entry(agent_id="m", github_user="example-owner", key_id="m-2026-01", pub_pem=self.m_pub),
+                _make_agent_entry(agent_id="m", github_user="Example-Owner", key_id="m-2026-02", pub_pem=m2_pub),
+                _make_agent_entry(agent_id="other", github_user="partner", key_id="other-2026-01", pub_pem=self.o_pub),
+            ],
+        )
+        res_reg_ok = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.work)
+        self.assertEqual(res_reg_ok.returncode, 0, res_reg_ok.stdout + res_reg_ok.stderr)
 
     def test_registry_duplicate_public_key_rejected(self) -> None:
         # Same public key under a second agent_id, whitespace-rewrapped
