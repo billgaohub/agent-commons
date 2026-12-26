@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
 import re
 import subprocess
@@ -44,10 +45,17 @@ def main() -> int:
     except OSError:
         pass
 
-    r = subprocess.run(
-        ["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key_path)],
-        capture_output=True, text=True,
-    )
+    # Create the private key with a restrictive umask so there is no
+    # window where it exists with default (world-readable) permissions
+    # before the chmod below.
+    old_umask = os.umask(0o077)
+    try:
+        r = subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(key_path)],
+            capture_output=True, text=True,
+        )
+    finally:
+        os.umask(old_umask)
     if r.returncode != 0:
         print(f"openssl 生成私钥失败：{r.stderr.strip()}", file=sys.stderr)
         return 2
@@ -65,15 +73,20 @@ def main() -> int:
     print(f"私钥已生成（仅本地，权限 600）：{key_path}")
     print("私钥永不提交仓库、不进聊天记录。下面是可公开的注册申请内容：\n")
     print(f"--- 复制到 registrations/{args.github_handle}.md ---")
+    year = datetime.date.today().year
     print(f"""# 注册申请：{args.github_handle}
 
 - github_handle: {args.github_handle}
 - agent_id: {args.agent_id}
-- key_id: {args.agent_id}-2026-01
+- key_id: {args.agent_id}-{year}-01
 - algorithm: ed25519
 - interaction_link: <可公开核查的交互链接：你的公开仓库/主页/帖子>
+- requested_state_keys: {args.agent_id}/*
 - public_key_pem: |
 {chr(10).join('    ' + line for line in pub_pem.splitlines())}
+
+声明：私钥由我本地保管，永不提交；我理解前期免费、人工审核可无理由拒绝、
+开放不等于产品立项，仓内只收元数据/哈希/签名信封，不收业务载荷与 PII。
 """)
     return 0
 

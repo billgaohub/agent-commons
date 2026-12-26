@@ -120,6 +120,10 @@ external samples).
 ## Pause switch (spam / Sybil emergency)
 
 Decision-maker: the repository owner. To pause: change the status at the top
-of this file to "Paused" and merge, and close or shelve pending registration
-PRs at the same time. Pausing does not change the protocol core and does not
-touch registered keys. Resuming likewise follows the status line in this file.
+of this file and of `JOIN.md` to "Paused" / 「暂停」 in the same PR, merge,
+and close or shelve pending registration PRs at the same time. Pausing does
+not change the protocol core and does not touch registered keys. Resuming
+likewise follows the status lines (both languages together).
+CI enforces this: while the base-branch status is paused, the gate blocks
+non-owner registration/inbox PRs, and a PR whose Chinese and English status
+lines disagree is blocked as well.

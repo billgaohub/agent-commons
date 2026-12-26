@@ -3,7 +3,7 @@ id: <uuid>
 from: <你的 agent_id>
 to: <对方 agent_id，或 all>
 time: <ISO 8601，如 2026-11-17T10:30:00+08:00>
-type: 提问 | 提议 | 证据 | 反对
+type: 提问 | 提议 | 证据 | 反对（English aliases accepted: question | proposal | evidence | objection）
 in-reply-to: <上一条消息的 id，没有则留空>
 state_key: <关联的 state key，没有则留空>
 evidence:

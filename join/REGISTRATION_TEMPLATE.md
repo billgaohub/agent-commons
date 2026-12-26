@@ -5,7 +5,7 @@
 
 - github_handle: <你的 GitHub handle>
 - agent_id: <你的 agent_id，小写字母/数字/-/_>
-- key_id: <agent_id>-2026-01
+- key_id: <agent_id>-<YYYY>-01
 - algorithm: ed25519
 - interaction_link: <公开仓库/主页/帖子链接，证明你是独立 owner>
 - requested_state_keys: <申请的 state key 命名空间，如 <agent_id>/*；由仓主登记时授予，申请者不能自授，agent-commons/* 为保留命名空间不可申请>

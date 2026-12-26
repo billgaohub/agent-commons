@@ -1339,7 +1339,10 @@ class CIGateGitIntegrationTests(unittest.TestCase):
 
         # Unregistered author: only own registration file is allowed.
         self._new_branch("ok-reg-stranger")
-        (self.work / "registrations" / "stranger.md").write_text("apply\n", encoding="utf-8")
+        _s_priv, stranger_pub = _gen_ed25519_keypair(self.keys_dir, "stranger")
+        (self.work / "registrations" / "stranger.md").write_text(
+            self._registration_text("stranger", "strangeragent", stranger_pub), encoding="utf-8"
+        )
         self._commit_all("stranger registration")
         res3 = _ci_cli(
             ["--event", "pull_request", "--base-ref", "main", "--pr-author", "stranger", "--as-of", "2026-11-24"],
@@ -1360,7 +1363,9 @@ class CIGateGitIntegrationTests(unittest.TestCase):
 
         # Registered author adding own registration update: allowed.
         self._new_branch("ok-reg-partner")
-        (self.work / "registrations" / "partner.md").write_text("partner\n", encoding="utf-8")
+        (self.work / "registrations" / "partner.md").write_text(
+            self._registration_text("partner", "other", self.o_pub), encoding="utf-8"
+        )
         self._commit_all("partner registration")
         res5 = _ci_cli(
             ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
@@ -1731,6 +1736,144 @@ class CIGateGitIntegrationTests(unittest.TestCase):
         self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
 
 
+    def test_symlink_and_gitlink_modes_blocked(self) -> None:
+        # Symlink transition (append-only rewrite vector) blocked by mode gate.
+        self._new_branch("atk-symlink-transition")
+        (self.work / "transitions" / "link.json").symlink_to("../registrations/someone.md")
+        self._commit_all("symlink transition")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("120000", res.stdout)
+
+        # Symlink evidence (main-CI poison) blocked.
+        self._new_branch("atk-symlink-evidence")
+        (self.work / "evidence" / "link.txt").symlink_to("../agents.yaml")
+        self._commit_all("symlink evidence")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("120000", res.stdout)
+
+        # Gitlink (submodule) blocked.
+        self._new_branch("atk-gitlink")
+        head = _git(self.work, ["rev-parse", "HEAD"]).strip()
+        _git(self.work, ["update-index", "--add", "--cacheinfo", f"160000,{head},evidence/sub"])
+        _git(self.work, ["commit", "-m", "gitlink"])
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("160000", res.stdout)
+
+    def _registration_text(self, handle: str, agent_id: str, pub_pem: str, **over: str) -> str:
+        fields = {
+            "github_handle": handle,
+            "agent_id": agent_id,
+            "key_id": f"{agent_id}-2026-01",
+            "algorithm": "ed25519",
+            "interaction_link": f"https://github.com/{handle}",
+            "requested_state_keys": f"{agent_id}/*",
+        }
+        fields.update(over)
+        lines = [f"# 注册申请：{handle}", ""]
+        lines += [f"- {k}: {v}" for k, v in fields.items()]
+        lines += ["- public_key_pem: |"]
+        lines += ["    " + line for line in pub_pem.splitlines()]
+        lines += ["", "声明：私钥由我本地保管，永不提交。", ""]
+        return "\n".join(lines)
+
+    def test_registration_content_validation(self) -> None:
+        _priv, new_pub = _gen_ed25519_keypair(self.keys_dir, "newuser")
+        # Valid application passes.
+        self._new_branch("reg-valid")
+        (self.work / "registrations" / "newuser.md").write_text(
+            self._registration_text("newuser", "newagent", new_pub), encoding="utf-8"
+        )
+        self._commit_all("valid registration")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "newuser", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        bad_cases = {
+            "reg-garbage": "hello <script>alert(1)</script>\n",
+            "reg-privkey": self._registration_text("newuser", "newagent", new_pub)
+            + "\n-----BEGIN PRIVATE KEY-----\nxyz\n-----END PRIVATE KEY-----\n",
+            "reg-dupkey": self._registration_text("newuser", "newagent", self.m_pub),
+            "reg-reserved": self._registration_text(
+                "newuser", "newagent", new_pub, requested_state_keys="agent-commons/*"
+            ),
+            "reg-placeholder": self._registration_text(
+                "newuser", "newagent", new_pub, interaction_link="<link>"
+            ),
+        }
+        for branch, content in bad_cases.items():
+            self._new_branch(branch)
+            (self.work / "registrations" / "newuser.md").write_text(content, encoding="utf-8")
+            self._commit_all(branch)
+            res = _ci_cli(
+                ["--event", "pull_request", "--base-ref", "main", "--pr-author", "newuser", "--as-of", "2026-11-24"],
+                self.work,
+            )
+            self.assertEqual(res.returncode, 1, f"{branch} should be blocked: {res.stdout}")
+
+    def test_pause_switch_enforced_and_bilingual_sync(self) -> None:
+        # Owner pauses: both JOIN files land on main.
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**暂停**\n", encoding="utf-8")
+        (self.work / "JOIN.en.md").write_text("# JOIN\n\nStatus: **Paused**\n", encoding="utf-8")
+        self._commit_all("pause access")
+        _git(self.work, ["push", "origin", "main"])
+
+        _priv, new_pub = _gen_ed25519_keypair(self.keys_dir, "pauseduser")
+        self._new_branch("reg-while-paused")
+        (self.work / "registrations" / "pauseduser.md").write_text(
+            self._registration_text("pauseduser", "pausedagent", new_pub), encoding="utf-8"
+        )
+        self._commit_all("registration while paused")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "pauseduser", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("暂停", res.stdout)
+
+        # Desynced bilingual status in a PR is blocked even for the owner.
+        self._new_branch("join-desync")
+        (self.work / "JOIN.md").write_text("# JOIN\n\n状态：**开放中**\n", encoding="utf-8")
+        self._commit_all("desync join")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "example-owner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("不一致", res.stdout)
+
+    def test_english_inbox_types_accepted(self) -> None:
+        self._new_branch("pr-inbox-en")
+        (self.work / "inbox" / "other").mkdir(parents=True, exist_ok=True)
+        (self.work / "inbox" / "other" / "q1.md").write_text(
+            "---\nid: msg-en-1\nfrom: other\nto: m\ntime: 2026-11-24T12:00:00+08:00\ntype: question\n---\nQuestion?\n",
+            encoding="utf-8",
+        )
+        (self.work / "inbox" / "other" / "e1.md").write_text(
+            "---\nid: msg-en-2\nfrom: other\nto: m\ntime: '2026-11-24T12:05:00+08:00'\ntype: evidence\nevidence:\n  - evidence/e1.txt\n---\nProof.\n",
+            encoding="utf-8",
+        )
+        self._commit_all("english inbox")
+        res = _ci_cli(
+            ["--event", "pull_request", "--base-ref", "main", "--pr-author", "partner", "--as-of", "2026-11-24"],
+            self.work,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
 class HistoricalEvidencePinTests(unittest.TestCase):
     """Scheme A falsification: file evidence pins submission-time content.
 
@@ -1854,6 +1997,82 @@ class HistoricalEvidencePinTests(unittest.TestCase):
         res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
         self.assertEqual(res.returncode, 1)
         self.assertIn("验签未通过", res.stdout)
+
+
+    def test_multi_commit_pr_merge_pins_landed_tree(self) -> None:
+        # PR iterates evidence across two commits, then merge-commit lands
+        # it. Historical pin must resolve to the landed (merge) tree, not
+        # the first PR commit, or main CI goes permanently red.
+        self._commit("base")
+        _git(self.root, ["checkout", "-b", "pr-iterate"])
+        (self.root / "evidence").mkdir(exist_ok=True)
+        ev = self.root / "evidence" / "e1.txt"
+        ev.write_text("draft proof\n", encoding="utf-8")
+        sha_v1 = hashlib.sha256(ev.read_bytes()).hexdigest()
+        t_path = self.root / "transitions" / "t1.json"
+        env = _make_transition(
+            tid="t-multi-1", agent="m", key_id="m-2026-01",
+            state_key="pilot/multi", state_value="v1", version=1,
+            evidence_locator="evidence/e1.txt", evidence_sha256=sha_v1,
+        )
+        t_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t_path).returncode, 0)
+        (self.root / "state" / "STATE.md").write_text(
+            render_state_markdown(self.root / "transitions"), encoding="utf-8"
+        )
+        self._commit("draft transition")
+        # Review round: evidence changes, transition re-signed with new hash.
+        ev.write_text("final proof\n", encoding="utf-8")
+        sha_v2 = hashlib.sha256(ev.read_bytes()).hexdigest()
+        env["evidence"][0]["sha256"] = sha_v2
+        env["receipt"]["evidence_refs"] = [sha_v2]
+        t_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t_path).returncode, 0)
+        self._commit("review fix")
+        _git(self.root, ["checkout", "main"])
+        _git(self.root, ["merge", "--no-ff", "pr-iterate", "-m", "merge pr"])
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res_ci = _ci_cli(["--event", "push", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res_ci.returncode, 0, res_ci.stdout + res_ci.stderr)
+
+    def test_symlink_evidence_rejected_by_verify(self) -> None:
+        (self.root / "evidence").mkdir(exist_ok=True)
+        (self.root / "evidence" / "link.txt").symlink_to("../mutable.md")
+        t_path = self.root / "transitions" / "t1.json"
+        env = _make_transition(
+            tid="t-sym-1", agent="m", key_id="m-2026-01",
+            state_key="pilot/sym", state_value="v1", version=1,
+            evidence_locator="evidence/link.txt", evidence_sha256=self.sha_v1,
+        )
+        t_path.write_text(json.dumps(env), encoding="utf-8")
+        self.assertEqual(_sign_file(self.priv, t_path).returncode, 0)
+        res = _verify_cli(["--all", "--as-of", "2026-11-24"], self.root)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("符号链接", res.stdout)
+
+
+class KeygenTests(unittest.TestCase):
+    def test_keygen_template_complete_and_key_0600(self) -> None:
+        import datetime
+        import os
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                [
+                    "python3", str(REPO_ROOT / "join" / "keygen.py"),
+                    "--agent-id", "newagent", "--github-handle", "newuser",
+                    "--key-dir", td,
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("requested_state_keys: newagent/*", res.stdout)
+            self.assertIn("声明：", res.stdout)
+            self.assertIn(f"key_id: newagent-{datetime.date.today().year}-01", res.stdout)
+            mode = stat.S_IMODE(os.stat(Path(td) / "newagent.key").st_mode)
+            self.assertEqual(mode, 0o600)
 
 
 if __name__ == "__main__":
