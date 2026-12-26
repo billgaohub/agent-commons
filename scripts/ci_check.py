@@ -36,8 +36,15 @@ from verify import (  # noqa: E402
     verify_repository,
 )
 
-ALLOWED_INBOX_TYPES = frozenset({"提问", "提议", "证据", "反对"})
+ALLOWED_INBOX_TYPES = frozenset(
+    {"提问", "提议", "证据", "反对", "question", "proposal", "evidence", "objection"}
+)
 ALLOWED_AGENT_STATUSES = frozenset({"active", "pending", "revoked"})
+# Only regular files may enter the repo through a PR. Symlinks (120000)
+# would let an append-only path be rewritten by editing its target, and
+# gitlinks (160000) smuggle a submodule reference past the whitelist.
+ALLOWED_FILE_MODES = frozenset({"100644", "100755"})
+_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 
 
@@ -206,6 +213,77 @@ def _parse_name_status(output: str) -> list[tuple[str, list[str]]]:
     return entries
 
 
+def validate_changed_file_modes(repo_root: Path, diff_range: str) -> int:
+    """Reject symlink/gitlink (and any non-regular) modes in a PR diff.
+
+    The path whitelist alone is not enough: a symlink at an append-only
+    path (transitions/, inbox/, evidence/) can be rewritten afterwards by
+    editing its target file, and a symlink evidence file poisons the
+    historical pinned-hash check after merge. Check the new-side mode of
+    every changed path from ``git diff --raw``; deletions (new mode
+    000000) are governed by the append-only/whitelist checks.
+    """
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--raw", "-z", diff_range],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        raise GateError(
+            f"git diff --raw 失败：{res.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    fields = res.stdout.split(b"\0")
+    checked = 0
+    i = 0
+    while i < len(fields):
+        meta = fields[i].decode("utf-8", "replace").strip()
+        i += 1
+        if not meta:
+            continue
+        # :<old-mode> <new-mode> <old-sha> <new-sha> <status>
+        parts = meta.lstrip(":").split()
+        if len(parts) != 5:
+            raise GateError(f"无法解析 git diff --raw 输出：{meta!r}")
+        _old_mode, new_mode, _old_sha, _new_sha, status = parts
+        n_paths = 2 if status[:1] in ("R", "C") else 1
+        paths = [
+            fields[i + k].decode("utf-8", "replace") for k in range(n_paths)
+        ]
+        i += n_paths
+        if status[:1] == "D":
+            continue
+        if new_mode not in ALLOWED_FILE_MODES:
+            raise GateError(
+                f"PR 含非普通文件 mode {new_mode}（{status} {paths}）："
+                "禁止 symlink（120000）/gitlink（160000）等非普通文件进入仓库"
+            )
+        checked += 1
+    return checked
+
+
+def validate_tree_file_modes(repo_root: Path, ref: str = "HEAD") -> int:
+    """Push-side propagation check: every tracked file must be regular."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "-z", ref],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        # Not a git checkout (standalone script use): nothing to check.
+        return 0
+    checked = 0
+    for entry in res.stdout.split(b"\0"):
+        if not entry.strip():
+            continue
+        meta, _, path = entry.partition(b"\t")
+        mode = meta.decode("utf-8", "replace").split()[0]
+        if mode not in ALLOWED_FILE_MODES:
+            raise GateError(
+                f"仓库含非普通文件 mode {mode}："
+                f"{path.decode('utf-8', 'replace')}（禁止 symlink/gitlink）"
+            )
+        checked += 1
+    return checked
+
+
 def _normalize_repo_posix(raw_path: str) -> str:
     cleaned = raw_path.strip().replace("\\", "/")
     while cleaned.startswith("./"):
@@ -335,10 +413,10 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
             f"{rel_path}：frontmatter type 必须属于 {sorted(ALLOWED_INBOX_TYPES)}（实际={msg_type!r}）"
         )
 
-    if msg_type == "证据":
+    if msg_type in ("证据", "evidence"):
         ev = fm.get("evidence")
         if not isinstance(ev, list):
-            raise GateError(f"{rel_path}：type='证据' 时 frontmatter.evidence 必须为非空列表")
+            raise GateError(f"{rel_path}：type='证据'/'evidence' 时 frontmatter.evidence 必须为非空列表")
         valid_ev = [
             item
             for item in ev
@@ -346,8 +424,186 @@ def _validate_inbox_message(path: Path, rel_path: str, expected_agent_id: str) -
         ]
         if not valid_ev:
             raise GateError(
-                f"{rel_path}：type='证据' 的消息禁止无来源断言（evidence 不能为空或占位符）"
+                f"{rel_path}：type='证据'/'evidence' 的消息禁止无来源断言（evidence 不能为空或占位符）"
             )
+
+
+def _registration_field(text: str, name: str) -> str | None:
+    m = re.search(rf"^-\s*{re.escape(name)}:\s*(.+?)\s*$", text, re.MULTILINE)
+    return m.group(1).strip() if m else None
+
+
+def validate_registration_content(
+    *,
+    repo_root: Path,
+    rel_path: str,
+    pr_author: str,
+    is_owner: bool,
+    base_agents: dict[str, dict[str, Any]],
+) -> None:
+    """Content-check a registration application (not just its path).
+
+    A green check on a registration PR must mean the distinctness trio is
+    present and sane: handle matching the file (and, for non-owners, the
+    PR author), a parseable Ed25519 public key that is not already
+    registered, a public interaction link, a requested namespace outside
+    the reserved one, and the declaration. Private-key material, binary
+    junk, and placeholders are rejected here, not left to human review.
+    """
+    target = repo_root / rel_path
+    raw = target.read_bytes()
+    if len(raw) > 65536 or b"\0" in raw:
+        raise GateError(f"{rel_path}：注册申请过大或含二进制内容")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GateError(f"{rel_path}：注册申请必须是 UTF-8 文本") from exc
+    if "PRIVATE KEY" in text:
+        raise GateError(f"{rel_path}：含私钥样式内容，私钥永不提交仓库")
+
+    handle = PurePosixPath(rel_path).stem
+    fields = {
+        name: _registration_field(text, name)
+        for name in (
+            "github_handle",
+            "agent_id",
+            "key_id",
+            "algorithm",
+            "interaction_link",
+            "requested_state_keys",
+        )
+    }
+    for name, value in fields.items():
+        if not value or is_placeholder(value):
+            raise GateError(f"{rel_path}：注册字段 {name} 缺失或为占位符")
+    if not _same_github_user(fields["github_handle"], handle):
+        raise GateError(
+            f"{rel_path}：github_handle {fields['github_handle']!r} 与文件名 {handle!r} 不一致"
+        )
+    if not is_owner and not _same_github_user(handle, pr_author):
+        raise GateError(f"{rel_path}：注册文件 handle 与 PR 作者 {pr_author!r} 不一致")
+    if not _AGENT_ID_RE.match(fields["agent_id"] or ""):
+        raise GateError(f"{rel_path}：agent_id 格式非法：{fields['agent_id']!r}")
+    if fields["algorithm"] != "ed25519":
+        raise GateError(f"{rel_path}：algorithm 必须为 ed25519")
+    link = fields["interaction_link"] or ""
+    if not re.match(r"^https?://[^\s<>]+$", link):
+        raise GateError(f"{rel_path}：interaction_link 必须是公开 http(s) 链接")
+    for grant in (fields["requested_state_keys"] or "").split(","):
+        grant = grant.strip()
+        if not state_key_grant_valid(grant):
+            raise GateError(f"{rel_path}：requested_state_keys 条目非法：{grant!r}")
+        if grant == RESERVED_STATE_PREFIX or grant.startswith(
+            RESERVED_STATE_PREFIX + "/"
+        ):
+            raise GateError(
+                f"{rel_path}：requested_state_keys 不得申请保留命名空间 "
+                f"{RESERVED_STATE_PREFIX}/*"
+            )
+    if "声明" not in text and "Declaration" not in text:
+        raise GateError(f"{rel_path}：缺少声明段（见 join/REGISTRATION_TEMPLATE.md）")
+
+    pem_match = re.search(
+        r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", text, re.DOTALL
+    )
+    if pem_match is None:
+        raise GateError(f"{rel_path}：缺少 public_key_pem 公钥 PEM")
+    der = normalize_public_key_pem(pem_match.group(0))
+    if not der:
+        raise GateError(f"{rel_path}：public_key_pem 无法被 openssl 解析")
+    # Ed25519 SPKI DER is a fixed 44 bytes with a fixed prefix; anything
+    # else (RSA/EC) could register but never verify a signature.
+    if len(der) != 88 or not der.startswith("302a300506032b6570032100"):
+        raise GateError(f"{rel_path}：public_key_pem 不是 Ed25519 公钥")
+
+    for entry in base_agents.values():
+        same_user = _same_github_user(entry.get("github_user"), handle)
+        if same_user and entry.get("agent_id") != fields["agent_id"]:
+            raise GateError(
+                f"{rel_path}：github_user {handle!r} 已登记为 agent "
+                f"{entry.get('agent_id')!r}（distinct 核查）"
+            )
+        if not same_user and normalize_public_key_pem(
+            entry.get("public_key_pem")
+        ) == der:
+            raise GateError(
+                f"{rel_path}：公钥已在 agents.yaml 登记（公钥全局唯一，CI 强制）"
+            )
+
+
+def _join_status(text: str) -> str | None:
+    """Classify a JOIN status line as 'open' / 'paused' / None (unknown)."""
+    m = re.search(r"(?:状态|Status)[:：]\s*\*\*(.+?)\*\*", text)
+    if not m:
+        return None
+    status = m.group(1)
+    if "暂停" in status or "paused" in status.lower():
+        return "paused"
+    if "开放" in status or "open" in status.lower():
+        return "open"
+    return None
+
+
+def _base_file_text(repo_root: Path, base_target: str, rel_path: str) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{base_target}:{rel_path}"],
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout if res.returncode == 0 else None
+
+
+def validate_pause_switch(
+    *,
+    repo_root: Path,
+    base_target: str,
+    changed_files: list[str],
+    is_owner: bool,
+) -> str:
+    """Enforce the JOIN pause switch in CI, not just in prose.
+
+    The base-branch JOIN.md/JOIN.en.md status decides: while paused,
+    non-owner registration and inbox PRs are blocked. The two language
+    versions must agree, in base and in the PR, so pausing one file
+    cannot leave the other inviting applications.
+    """
+    base_statuses = {}
+    for rel in ("JOIN.md", "JOIN.en.md"):
+        text = _base_file_text(repo_root, base_target, rel)
+        if text is not None:
+            base_statuses[rel] = _join_status(text)
+    if not base_statuses:
+        return "pause-switch: no JOIN file in base, skipped"
+    if len(set(base_statuses.values())) > 1 or None in base_statuses.values():
+        raise GateError(
+            f"base JOIN 状态不一致或无法识别：{base_statuses}（中英须同步）"
+        )
+    base_status = next(iter(base_statuses.values()))
+
+    pr_statuses = {}
+    for rel in ("JOIN.md", "JOIN.en.md"):
+        target = repo_root / rel
+        if rel in base_statuses and not target.is_file():
+            raise GateError(f"{rel} 不得删除（暂停开关载体）")
+        if target.is_file():
+            pr_statuses[rel] = _join_status(target.read_text(encoding="utf-8"))
+    if pr_statuses and (
+        len(set(pr_statuses.values())) > 1 or None in pr_statuses.values()
+    ):
+        raise GateError(f"PR 中 JOIN 状态不一致或无法识别：{pr_statuses}（中英须同步）")
+
+    if base_status == "paused" and not is_owner:
+        blocked = [
+            f
+            for f in changed_files
+            if (f.startswith("registrations/") and f != "registrations/README.md")
+            or (f.startswith("inbox/") and f != "inbox/_TEMPLATE.md")
+        ]
+        if blocked:
+            raise GateError(
+                f"公开接入已暂停（JOIN 状态=暂停），新注册/inbox PR 被 CI 拦截：{blocked}"
+            )
+    return f"pause-switch: base JOIN status={base_status}"
 
 
 def validate_non_owner_path_whitelist(
@@ -430,6 +686,10 @@ def run_pull_request_checks(
         if line.strip()
     ]
 
+    # 0. 文件 mode 门禁（所有作者）：symlink/gitlink 不得进入仓库，
+    # 否则 append-only 路径可经目标文件事后改写、evidence 可投毒。
+    modes_checked = validate_changed_file_modes(repo_root, diff_range)
+
     # 1. 受保护治理路径权限锁（以 base 分支上的 repo_owner 为准，防 PR 自修改信任根或 CI）
     protected_hits = [
         f
@@ -478,6 +738,31 @@ def run_pull_request_checks(
                 pr_author=pr_author,
                 active_agent_ids=active_agent_ids,
             )
+
+        # 2.6 暂停开关 CI 执行 + 注册申请内容校验
+        pause_msg = validate_pause_switch(
+            repo_root=repo_root,
+            base_target=base_target,
+            changed_files=changed_files,
+            is_owner=is_owner,
+        )
+        registrations_checked = 0
+        for status, paths in _parse_name_status(
+            _run_git(repo_root, ["diff", "--name-status", diff_range, "--", "registrations/"])
+        ):
+            rel_path = paths[-1]
+            if rel_path == "registrations/README.md" or status[:1] not in ("A", "M"):
+                continue
+            if not rel_path.endswith(".md") or "/" in rel_path[len("registrations/"):]:
+                raise GateError(f"registrations/ 只允许顶层 <handle>.md 申请文件：{rel_path}")
+            validate_registration_content(
+                repo_root=repo_root,
+                rel_path=rel_path,
+                pr_author=pr_author,
+                is_owner=is_owner,
+                base_agents=base_agents,
+            )
+            registrations_checked += 1
 
         # 3. transitions/ 必须严格 append-only
         trans_entries = _parse_name_status(
@@ -582,7 +867,8 @@ def run_pull_request_checks(
                 inbox_checked += 1
 
     msgs = [
-        f"trust-root: base={base_target}, pr_author={pr_author}, protected_touched={len(protected_hits)}, whitelist_checked={whitelist_checked}",
+        f"trust-root: base={base_target}, pr_author={pr_author}, protected_touched={len(protected_hits)}, whitelist_checked={whitelist_checked}, modes_checked={modes_checked}, registrations_checked={registrations_checked}",
+        pause_msg,
         f"transitions: {len(trans_summaries)} verified ({len(added_transitions)} new)",
         f"evidence: referenced-file append-only checked (owner_exemptions={ev_exempted})",
         state_msg,
@@ -592,6 +878,7 @@ def run_pull_request_checks(
 
 
 def run_push_checks(repo_root: Path, as_of_date: date) -> list[str]:
+    modes_checked = validate_tree_file_modes(repo_root)
     validate_registry_schema(repo_root / "agents.yaml")
     try:
         trans_summaries = verify_repository(
@@ -610,6 +897,7 @@ def run_push_checks(repo_root: Path, as_of_date: date) -> list[str]:
         raise GateError(state_msg)
 
     return [
+        f"file-modes: {modes_checked} tracked file(s) regular",
         "registry: agents.yaml schema valid",
         f"transitions: {len(trans_summaries)} historical record(s) verified",
         state_msg,

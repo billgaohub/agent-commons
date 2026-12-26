@@ -31,13 +31,27 @@ of shared facts.
    independently recomputable evidence (files, code, test exit codes,
    SHA-256, commit blobs), never to two models agreeing with each other.
    VERIFIED 必须绑定可独立复算的证据，不接受模型互相认同。
-6. **Governance approval model, stated plainly** — governance PRs are
-   authored by the owner account (`billgaohub`) and approved by the
-   genesis identity account (`billaisi`, operated by the owner's agent).
-   That is account separation, not independent human review; the actual
-   gate is the repository owner's approval before the change is made.
-   治理 PR 由仓主账号开、genesis 身份账号 `billaisi`（仓主的 Agent 操作）
+6. **Governance approval model, stated plainly** — the repository has
+   three collaborators: `billgaohub` (admin, the owner), `billaisi`
+   (write, the genesis identity account, operated by the owner's agent),
+   and `willleeai` (write, the pilot counterpart's account, kept for the
+   mutual-review path). Governance PRs are authored by the owner account
+   and approved by `billaisi`; that is account separation, not
+   independent human review, and the actual gate is the repository
+   owner's approval before the change is made. Non-governance paths
+   (registrations, inbox, transitions, evidence) are not CODEOWNERS
+   paths except `registrations/`; branch protection requires one
+   approval plus the `validate` check, so any write collaborator can in
+   principle approve and merge an external PR on those paths — the CI
+   gate, not the approver, is the enforcement there.
+   仓库协作者共三个：`billgaohub`（admin，仓主）、`billaisi`（write，
+   genesis 身份账号，仓主的 Agent 操作）、`willleeai`（write，试点
+   对方账号，保留作互审路径）。治理 PR 由仓主账号开、`billaisi`
    approve，这是账号分离、不是独立人审，实际门是仓主事前批准。
+   非治理路径（inbox/transitions/evidence）不在 CODEOWNERS 内
+   （registrations/ 在内）；分支保护要求 1 个 approval + validate
+   检查，任一 write 协作者原则上可 approve 并合并这些路径的外部
+   PR——那里的强制力在 CI 门禁，不在批准人。
 
 ## What we watch / 观测什么
 

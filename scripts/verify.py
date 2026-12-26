@@ -401,19 +401,35 @@ def _verify_same_repo_github_blob(
 
 
 def _introducing_commit(repo_root: Path, transition_relpath: str) -> str | None:
-    """Return the commit that first added the transition file, or None if unknown.
+    """Return the mainline commit that landed the transition file, or None.
 
-    Evidence semantics (scheme A): a file-evidence hash pins the content as of
-    the commit that introduced the transition, not whatever the file contains
-    today. Mutable files (agents.yaml, JOIN.md, ...) may therefore evolve
-    after being cited without invalidating historical transitions.
+    Evidence semantics (scheme A): a file-evidence hash pins the content as
+    of the commit that landed the transition on the mainline, not whatever
+    the file contains today, and not an intermediate PR commit. A PR that
+    iterates evidence across several commits (draft, then review fix +
+    re-sign) must pin the final merged tree; pinning the first PR commit
+    that added the file would turn main CI permanently red after a merge
+    commit lands it. So walk the first-parent chain of origin/main (HEAD
+    when there is no origin/main, e.g. a local checkout) and take the
+    first commit whose tree adds the file. Mutable files (agents.yaml,
+    JOIN.md, ...) may therefore evolve after being cited without
+    invalidating historical transitions.
     """
     if _is_shallow_git_repo(repo_root):
         return None
+    ref = "HEAD"
+    probe = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "-q", "origin/main"],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode == 0:
+        ref = "origin/main"
     res = subprocess.run(
         [
-            "git", "-C", str(repo_root), "log", "--reverse", "--diff-filter=A",
-            "--format=%H", "--", transition_relpath,
+            "git", "-C", str(repo_root), "log", "--first-parent", "-m",
+            "--reverse", "--diff-filter=A", "--format=%H", ref,
+            "--", transition_relpath,
         ],
         capture_output=True,
         text=True,
@@ -422,6 +438,17 @@ def _introducing_commit(repo_root: Path, transition_relpath: str) -> str | None:
         return None
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
     return lines[0] if lines else None
+
+
+def _path_mode_at_commit(repo_root: Path, commit: str, relpath: str) -> str | None:
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", commit, "--", relpath],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    return res.stdout.split()[0]
 
 
 def _file_bytes_at_commit(repo_root: Path, commit: str, relpath: str) -> bytes | None:
@@ -473,6 +500,17 @@ def _validate_evidence(
         if ev_type == "file":
             if locator.startswith(("/", "\\")) or ".." in Path(locator).parts:
                 raise VerificationError(f"{ctx}：file locator 不允许绝对路径或 '..' 穿越（{locator!r}）")
+            # Symlink evidence is poison: the working tree follows the link
+            # (hash of target content) while the historical pinned check
+            # reads the blob (the link path string), so it can pass a PR
+            # and then turn main red forever. Reject any symlink component.
+            lexical = repo_root_resolved
+            for part in Path(locator).parts:
+                lexical = lexical / part
+                if lexical.is_symlink():
+                    raise VerificationError(
+                        f"{ctx}：file locator 路径含符号链接，禁止 symlink 证据（{locator!r}）"
+                    )
             target = (repo_root_resolved / locator).resolve()
             if not target.is_relative_to(repo_root_resolved):
                 raise VerificationError(f"{ctx}：file locator 越出仓库根目录（{locator!r}）")
@@ -487,6 +525,18 @@ def _validate_evidence(
             if historical and transition_relpath:
                 pinned_commit = _introducing_commit(repo_root_resolved, transition_relpath)
                 if pinned_commit is not None:
+                    pinned_mode = _path_mode_at_commit(
+                        repo_root_resolved, pinned_commit, locator
+                    )
+                    if pinned_mode is not None and pinned_mode not in (
+                        "100644",
+                        "100755",
+                    ):
+                        raise VerificationError(
+                            f"{ctx}：证据文件 {locator} 在落库 commit "
+                            f"{pinned_commit[:12]} 中是非普通文件 mode {pinned_mode}"
+                            "（禁止 symlink/gitlink 证据）"
+                        )
                     pinned_bytes = _file_bytes_at_commit(
                         repo_root_resolved, pinned_commit, locator
                     )
@@ -865,8 +915,12 @@ def _load_transitions_for_chain(
         for p in sorted(transitions_dir.glob("*.json")):
             if p.name == "_TEMPLATE.json":
                 continue
+            if p.is_symlink():
+                raise VerificationError(f"transition 文件不得是符号链接：{p}")
             paths.append(p.resolve())
     if extra_target is not None:
+        if extra_target.is_symlink():
+            raise VerificationError(f"transition 文件不得是符号链接：{extra_target}")
         resolved_target = extra_target.resolve()
         if not resolved_target.is_file():
             raise VerificationError(f"目标 transition 文件不存在：{extra_target}")
@@ -875,6 +929,8 @@ def _load_transitions_for_chain(
 
     loaded: list[tuple[Path, dict[str, Any]]] = []
     for p in paths:
+        if p.is_symlink():
+            raise VerificationError(f"transition 文件不得是符号链接：{p}")
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
